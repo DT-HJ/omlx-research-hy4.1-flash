@@ -1137,6 +1137,33 @@ def test_native_index_selection_matches_mlx(monkeypatch, kind):
     assert np.mean(overlap) > 0.995 and np.min(overlap) > 0.95
 
 
+@pytest.mark.skipif(
+    not indexing.decode_rows_ready(16, 4096, mx.bfloat16),
+    reason="needs 16-head dsa_decode_scores kernel",
+)
+@pytest.mark.parametrize("length", [1, 5])
+def test_flash_decode_16h_matches_mlx(length):
+    count = 4096 if length == 1 else 32768
+    mx.random.seed(17 + length)
+    q = (mx.random.normal((1, 16, length, 128)) * 0.3).astype(mx.bfloat16)
+    keys = (mx.random.normal((1, 1, count, 128)) * 0.3).astype(mx.bfloat16)
+    w = (mx.random.normal((1, length, 16)) * 0.3).astype(mx.float32)
+
+    got = (
+        indexing.scores(q, keys, w, causal=False)
+        if length == 1
+        else indexing.decode_batch_scores(q, keys, w)
+    )
+    assert got is not None
+    assert got.shape == (1, 1, length, count)
+    dots = q.astype(mx.float32) @ keys.astype(mx.float32).swapaxes(-1, -2)
+    ref = (mx.maximum(dots, 0.0) * w.swapaxes(-1, -2)[..., None]).sum(
+        axis=1, keepdims=True
+    )
+    g_np, r_np = np.array(got.astype(mx.float32)), np.array(ref)
+    assert np.max(np.abs(g_np - r_np)) / max(np.max(np.abs(r_np)), 1e-6) < 2e-2
+
+
 def _sparse_reference(q, kv, idx, scale, q_pe, k_pe, sinks):
     """fp32 sparse MLA with sinks: softmax over each row's usable slots."""
     total, length = kv.shape[2], q.shape[2]
