@@ -1986,9 +1986,12 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<|start|>",
     b"<|message|>",
     b"<|eom|>",
+    b"<think:opensource>",
+    b"</think:opensource>",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
 _M5_THINK_START, _M5_THINK_END = 271, 272
+_HY4_THINK_START, _HY4_THINK_END = 276, 277
 _MM_THINK_START, _MM_THINK_END = 265, 266
 _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 _MUSE_START_TOK, _MUSE_MESSAGE_TOK, _MUSE_EOM_TOK = 273, 274, 275
@@ -2179,6 +2182,32 @@ class TestGrammarThinkingBudget:
             [*prefix, *b"abc", _BUDGET_STOP],
             preferred=lambda token: ord("x") if token == _THINK_END else token,
         )
+
+    @pytest.mark.parametrize(
+        "ct_kwargs, output",
+        [
+            ({}, [*b"x", _HY4_THINK_END, *b'{"ok":true}']),
+            ({"enable_thinking": False}, [*b'{"ok":true}']),
+            ({"reasoning_effort": "no_think"}, [*b'{"ok":true}']),
+        ],
+    )
+    def test_hy4_grammar_follows_template_thinking_mode(
+        self, compiler, ct_kwargs, output
+    ):
+        engine = SimpleNamespace(model_type="hy_v4_flash", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            chat_template_kwargs=ct_kwargs,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        for token in [*output, _BUDGET_STOP]:
+            assert matcher.accept_token(token), _BUDGET_VOCAB[token]
+        assert matcher.is_terminated()
+        if _HY4_THINK_END in output:
+            matcher = xgr.GrammarMatcher(compiled)
+            assert not matcher.accept_token(_HY4_THINK_START)
 
     @pytest.mark.parametrize(
         "fmt, expected",

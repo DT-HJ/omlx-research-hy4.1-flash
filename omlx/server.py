@@ -239,7 +239,11 @@ from .api.utils import (
 from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
+from .engine.vlm import (
+    MINIMAX_M3_MODEL_TYPES,
+    _apply_hy_v4_reasoning_mode,
+    _apply_qwen4_moe_reasoning_mode,
+)
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -6461,6 +6465,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "mistral_large5"
     if reasoning_parser is None and engine.model_type in MUSE_GLIMMER_MODEL_TYPES:
         return "muse_glimmer"
+    if reasoning_parser is None and engine.model_type in ("hy_v4_vl", "hy_v4_flash"):
+        return "hy_v4"
     return reasoning_parser
 
 
@@ -6546,6 +6552,17 @@ def _compile_with_structural_tag(
                 and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
+    if reasoning_parser == "hy_v4":
+        template_kwargs = dict(ct_kwargs)
+        _apply_hy_v4_reasoning_mode("hy_v4_flash", template_kwargs)
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=template_kwargs.get("reasoning_effort") != "no_think",
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            open_tag="<think:opensource>",
+            close_tag="</think:opensource>",
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
