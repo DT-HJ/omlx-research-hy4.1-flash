@@ -449,7 +449,7 @@ def test_verify_exact_dense_gemv_matches_decode_rows(rows):
     assert mx.array_equal(actual, expected).item()
 
 
-@pytest.mark.parametrize("rows", [1, 3, 5])
+@pytest.mark.parametrize("rows", [1, 3, 5, 8])
 def test_dspark_head_gemv_matches_promoted_fp32_projection(rows):
     from omlx.patches.deepseek_v4.verify_qmv import dspark_head_gemv
 
