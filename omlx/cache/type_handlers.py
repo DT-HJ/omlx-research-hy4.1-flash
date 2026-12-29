@@ -47,6 +47,7 @@ class CacheType(Enum):
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
     QWEN4_BATCH_QSA_QUANTIZED_KVCACHE = "BatchQSAQuantizedKVCache"
     HY4_COMPRESSED_INDEX_CACHE = "CompressedIndexCache"
+    HY4_MLA_LATENT_INT8_CACHE = "MLALatentInt8Cache"
 
 
 @dataclass

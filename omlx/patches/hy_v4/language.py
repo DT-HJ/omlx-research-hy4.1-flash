@@ -23,6 +23,7 @@ from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer, Engram, engram_prefetch_scope
 from .index_cache import CompressedIndexCache
+from .latent_cache import MLALatentInt8Cache
 from .layers import (
     MLP,
     Attention,
@@ -384,12 +385,22 @@ class LanguageModel(nn.Module):
         # Not an array attribute, which nn.Module would count as a parameter.
         self._position_delta = SimpleNamespace(value=None)
         self._omlx_confidence_cut_threshold: float | None = None
+        self._omlx_mla_latent_scheme: str | None = None
         self.configure_mtp(False)
 
     def configure_confidence_cut(self, threshold: float | None) -> None:
         self._omlx_confidence_cut_threshold = (
             None if threshold is None else float(threshold)
         )
+
+    def configure_mla_latent_cache(self, scheme: str | None) -> None:
+        """Select sparse MLA latent KV storage (None/'bf16' or 'int8')."""
+        if scheme in (None, "", "bf16"):
+            self._omlx_mla_latent_scheme = None
+        elif scheme == "int8":
+            self._omlx_mla_latent_scheme = "int8"
+        else:
+            raise ValueError(f"Unsupported Hy4 MLA latent scheme: {scheme!r}")
 
     def configure_mtp(self, enabled: bool, depth: int = 5) -> None:
         """Arm DFly2 drafting (only when the drafter is attached)."""
@@ -479,7 +490,12 @@ class LanguageModel(nn.Module):
             if topk.shape[-1] != 2048:
                 return None
             index = mx.take(topk, row, axis=0).reshape(2048)
-            if dfly_sparse.available():
+            if isinstance(kv, MLALatentInt8Cache):
+                valid = (index >= first) & (index < end)
+                safe = mx.maximum(mx.minimum(index, end - 1), first)
+                lat_sel, pe_sel = kv.gather_slots(safe)
+                histories.append((lat_sel, pe_sel, valid))
+            elif dfly_sparse.available():
                 histories.append(
                     dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)
                 )
@@ -531,11 +547,22 @@ class LanguageModel(nn.Module):
                 topk, pick = topk[row], 0
             if topk is None:
                 # Shorter than the indexer's top-k: every committed slot.
-                latent = kv.keys[..., first:end, :]
-                histories.append((latent, kv.values[..., first:end, :], None))
+                if isinstance(kv, MLALatentInt8Cache):
+                    latent, pe = kv.dequant_all()
+                    histories.append(
+                        (latent[..., first:end, :], pe[..., first:end, :], None)
+                    )
+                else:
+                    latent = kv.keys[..., first:end, :]
+                    histories.append((latent, kv.values[..., first:end, :], None))
                 continue
             index = topk[0, 0, pick]
-            if dfly_sparse.available():
+            if isinstance(kv, MLALatentInt8Cache):
+                valid = (index >= first) & (index < end)
+                safe = mx.clip(index, first, end - 1)
+                lat_sel, pe_sel = kv.gather_slots(safe)
+                histories.append((lat_sel, pe_sel, valid))
+            elif dfly_sparse.available():
                 histories.append(
                     dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)
                 )
@@ -604,7 +631,11 @@ class LanguageModel(nn.Module):
             if attention.kind == "sliding":
                 caches.append(RotatingKVCache(max_size=attention.window, keep=0))
                 continue
-            entries = [KVCache()]
+            entries = [
+                MLALatentInt8Cache()
+                if self._omlx_mla_latent_scheme == "int8"
+                else KVCache()
+            ]
             if attention.index_module is not None:
                 if isinstance(attention.index_module, CompressedIndexer):
                     entries.append(

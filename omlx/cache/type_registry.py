@@ -89,6 +89,7 @@ class CacheTypeRegistry:
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
         "BatchQSAQuantizedKVCache": CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE,
         "CompressedIndexCache": CacheType.HY4_COMPRESSED_INDEX_CACHE,
+        "MLALatentInt8Cache": CacheType.HY4_MLA_LATENT_INT8_CACHE,
     }
 
     # Default handler instance

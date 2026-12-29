@@ -48,8 +48,10 @@ def _register_cache_handlers() -> None:
     from omlx.cache.type_registry import CacheTypeRegistry
 
     from .cache_handlers import CompressedIndexCacheHandler
+    from .latent_cache_handler import MLALatentInt8CacheHandler
 
     CacheTypeRegistry.register(CompressedIndexCacheHandler())
+    CacheTypeRegistry.register(MLALatentInt8CacheHandler())
 
 
 def apply_patch() -> bool:

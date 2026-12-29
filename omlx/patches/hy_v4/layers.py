@@ -27,6 +27,7 @@ from . import exact, indexing, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
+from .latent_cache import MLALatentInt8Cache
 from .rope import TrailingRoPE, rotate
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
@@ -667,6 +668,25 @@ class Attention(nn.Module):
             if "post_proj_norm" in self:
                 out = self.post_proj_norm(out)
             return out, topk
+        if isinstance(kv_cache, MLALatentInt8Cache):
+            kv_cache.update_quant(latent, k_pe)
+            if topk is not None and length <= _VERIFY_ROWS:
+                out = self._attend_quant_selected(
+                    q_nope, q_pe, kv_cache, topk, mask, sinks
+                )
+            else:
+                lat_all, pe_all = kv_cache.dequant_all(dtype=q_nope.dtype)
+                if length == 1:
+                    out = self._decode(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
+                elif length <= _VERIFY_ROWS:
+                    out = self._verify(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
+                else:
+                    out = self._prefill(
+                        q_nope, q_pe, lat_all, pe_all, topk, mask, sinks
+                    )
+            if return_values:
+                return (out, gate), topk
+            return self._project_output(out, gate), topk
         if kv_cache is not None:
             latent, k_pe = kv_cache.update_and_fetch(latent, k_pe)
 
@@ -734,6 +754,34 @@ class Attention(nn.Module):
                 )
             )
         return mx.concatenate(rows, axis=2)
+
+    def _attend_quant_selected(self, q_nope, q_pe, kv_cache, topk, mask, sinks):
+        b, heads, length, _ = q_nope.shape
+        total = kv_cache.offset
+        index = topk[:, 0]
+        rows = mx.arange(total - length, total)
+        keep = (index < total) & (index <= rows[:, None])
+        safe = mx.minimum(index, total - 1)
+        mask = as_4d_mask(mask)
+        if mask is not None:
+            mask = mx.broadcast_to(mask, (b, 1, length, total))
+            keep = keep & mx.take_along_axis(mask[:, 0], safe, axis=-1)
+        width = index.shape[-1]
+        lat, pe = kv_cache.gather_slots(
+            safe[0].reshape(length * width), dtype=q_nope.dtype
+        )
+        lat = lat.reshape(b * length, 1, width, -1)
+        pe = pe.reshape(b * length, 1, width, -1)
+        q_pe = q_pe.swapaxes(1, 2).reshape(b * length, heads, 1, -1)
+        q_latent = self.embed_q(q_nope).swapaxes(1, 2).reshape(b * length, heads, 1, -1)
+        scores = (q_pe * self.scale) @ pe.swapaxes(-1, -2)
+        keep = keep.reshape(b * length, 1, 1, width)
+        scores = mx.where(keep, scores, masked_min(scores.dtype))
+        out = mx.fast.scaled_dot_product_attention(
+            q_latent, lat, lat, scale=self.scale, mask=scores, sinks=sinks
+        )
+        out = out.reshape(b, length, heads, -1).swapaxes(1, 2)
+        return self.unembed_out(out)
 
     def _decode(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
         if topk is not None:
