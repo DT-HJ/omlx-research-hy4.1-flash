@@ -21,7 +21,8 @@ from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_ar
 from . import dfly_sparse, exact, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
-from .flash import Engram, engram_prefetch_scope
+from .flash import CompressedIndexer, Engram, engram_prefetch_scope
+from .index_cache import CompressedIndexCache
 from .layers import (
     MLP,
     Attention,
@@ -605,7 +606,12 @@ class LanguageModel(nn.Module):
                 continue
             entries = [KVCache()]
             if attention.index_module is not None:
-                entries.append(KVCache())
+                if isinstance(attention.index_module, CompressedIndexer):
+                    entries.append(
+                        CompressedIndexCache(ratio=attention.index_module.ratio)
+                    )
+                else:
+                    entries.append(KVCache())
             if i == 0 and self.config.engram_layer_ids:
                 if len(entries) != 2:
                     raise ValueError("Engram history needs an indexed first layer")

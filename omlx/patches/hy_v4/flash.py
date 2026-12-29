@@ -19,6 +19,7 @@ from ..deepseek_v41.storage import (
 from . import exact, indexing, verify_dispatch
 from .config import TextConfig
 from .engram_ssd import open_embedding
+from .index_cache import BatchCompressedIndexCache, CompressedIndexCache
 from .rope import TrailingRoPE, rope_at, rotate, rotate_pairs
 
 _ROW_CHUNK = 256
@@ -104,6 +105,50 @@ class CompressedIndexer(nn.Module):
             )
         return history[:, :, slot]
 
+    def _encode_closed(self, tokens, cache, start, length, positions=None):
+        """Pool only groups closed by ``tokens`` into contiguous [1, G, D]."""
+        r = self.ratio
+        n_closed = (start + length) // r - start // r
+        if n_closed <= 0:
+            return None
+        b, _, d = tokens.shape
+        prior = min(r - 1, start)
+        parts = []
+        if prior < r - 1:
+            parts.append(mx.zeros((b, r - 1 - prior, d), dtype=tokens.dtype))
+        if prior:
+            parts.append(cache.tail_keys(prior))
+        seq = mx.concatenate(parts + [tokens], axis=1).astype(mx.float32)
+        first_end = ((start + r) // r) * r - 1
+        rel_start = first_end - start
+        span = seq[:, rel_start : rel_start + n_closed * r, :].reshape(
+            b, n_closed, r, d
+        )
+        v = span @ self.key_value_projection.weight.astype(mx.float32).T
+        g = span @ self.key_gate_projection.weight.astype(mx.float32).T
+        ape = self.intra_group_ape.astype(mx.float32)
+        pooled = (v * mx.softmax(g + ape, axis=2, precise=True)).sum(axis=2)
+        pooled = self.key_norm(pooled).astype(tokens.dtype)
+        end_slots = first_end + r * mx.arange(n_closed)[None]
+        if positions is None:
+            pooled = rope_at(
+                pooled, end_slots - (r - 1), self.rope_dims, self.rope_base
+            )
+        else:
+            starts = mx.maximum(end_slots - (r - 1), 0)
+            if positions.history is None:
+                if positions.general:
+                    raise ValueError("Image input needs the slot position history")
+                planes = mx.broadcast_to(
+                    positions.offset[None, :, None] + starts[None] - start,
+                    (3, positions.offset.shape[0], n_closed),
+                )
+            else:
+                planes = positions.history[:, :, starts[0]]
+            cos, sin = positions.tables_of(planes, self.rope_base, self.rope_dims)
+            pooled = rotate_pairs(pooled, cos, sin, self.rope_dims)
+        return pooled
+
     def _encode(self, tokens, cache, start, slots, positions=None):
         """Pooled key of every group that ends at one of the new slots.
 
@@ -117,7 +162,10 @@ class CompressedIndexer(nn.Module):
         if prior < r - 1:
             parts.append(mx.zeros((b, r - 1 - prior, d), dtype=tokens.dtype))
         if prior:
-            parts.append(cache.keys[:, 0, start - prior : start])
+            if isinstance(cache, BatchCompressedIndexCache):
+                parts.append(cache.tail_keys(prior))
+            else:
+                parts.append(cache.keys[:, 0, start - prior : start])
         seq = mx.concatenate(parts + [tokens], axis=1).astype(mx.float32)
         values = seq @ self.key_value_projection.weight.astype(mx.float32).T
         gates = seq @ self.key_gate_projection.weight.astype(mx.float32).T
@@ -155,19 +203,35 @@ class CompressedIndexer(nn.Module):
         slots = start + mx.arange(length)[None] - left[:, None]
         q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
         tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
-        pooled = self._encode(tokens, cache, start, slots, positions)
-        if cache is not None:
-            _, pooled = cache.update_and_fetch(tokens[:, None], pooled[:, None])
-            pooled = pooled[:, 0]
+        compact = isinstance(cache, CompressedIndexCache)
+        batch_compact = isinstance(cache, BatchCompressedIndexCache)
         total = start + length
+        if compact:
+            closed = self._encode_closed(tokens, cache, start, length, positions)
+            pooled = cache.append(tokens, closed)
+        elif batch_compact:
+            pooled = self._encode(tokens, cache, start, slots, positions)
+            closes = (slots >= self.ratio - 1) & (slots % self.ratio == self.ratio - 1)
+            group_pos = mx.where(closes, slots // self.ratio, -1)
+            cache.append(tokens, pooled, group_pos)
+        else:
+            pooled = self._encode(tokens, cache, start, slots, positions)
+            if cache is not None:
+                _, pooled = cache.update_and_fetch(tokens[:, None], pooled[:, None])
+                pooled = pooled[:, 0]
         if total <= self.topk:
             return None
         count = total // self.ratio
         ends = left[:, None] + (self.ratio - 1) + self.ratio * mx.arange(count)[None]
         valid = ends < total
-        groups = mx.take_along_axis(
-            pooled, mx.minimum(ends, total - 1)[..., None], axis=1
-        )
+        if compact:
+            groups = pooled[:, :count]
+        elif batch_compact:
+            groups = cache.row_groups(count)
+        else:
+            groups = mx.take_along_axis(
+                pooled, mx.minimum(ends, total - 1)[..., None], axis=1
+            )
         q = rotate(
             self.rope,
             q.swapaxes(1, 2),

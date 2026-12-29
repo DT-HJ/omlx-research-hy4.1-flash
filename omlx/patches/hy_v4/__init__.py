@@ -44,6 +44,14 @@ def _register_processor() -> None:
     _PROCESSOR_INSTALLED = True
 
 
+def _register_cache_handlers() -> None:
+    from omlx.cache.type_registry import CacheTypeRegistry
+
+    from .cache_handlers import CompressedIndexCacheHandler
+
+    CacheTypeRegistry.register(CompressedIndexCacheHandler())
+
+
 def apply_patch() -> bool:
     """Register the Hy4 model, processor and tool parser modules. Idempotent."""
     from ..hy_v3 import apply_hy_v3_patch
@@ -52,6 +60,7 @@ def apply_patch() -> bool:
     _register(_MODEL_ALIASES, model)
     _register(_PARSER_ALIASES, tool_parser)
     _register_processor()
+    _register_cache_handlers()
     # Hy4 shares Hy3's <think:opensource> pair; that patch teaches mlx-lm it.
     apply_hy_v3_patch()
     return True
