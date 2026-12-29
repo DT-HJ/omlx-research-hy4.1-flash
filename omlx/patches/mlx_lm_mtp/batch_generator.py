@@ -3559,7 +3559,17 @@ def _dspark_next_drafts(
     _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    block_conf = getattr(host, "dspark_block_confidence", None)
+    confs = (
+        block_conf(logits)
+        if step_logits is not None and block_conf is not None
+        else None
+    )
+    tops = (
+        confs
+        if confs is not None
+        else mx.exp(mx.stack([row.max() for row in draft_lps]))
+    )
     state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
     mx.async_eval(state.drafts, tops)

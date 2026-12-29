@@ -35,9 +35,7 @@ _INT4_ZERO_POINT = 8
 _SKIPPED_PREFIXES = (
     "visual.",
     "model.mtp_layers.",
-    "model.dfly_layers.confidence_head.",
     "model.dfly_layers.lm_head.",
-    "language_model.dfly.confidence_head.",
 )
 _VISION_PREFIX = "vit."
 _DFLY_PREFIX = "model.dfly_layers."
@@ -243,6 +241,17 @@ class Model(nn.Module):
         weights = {
             k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
         }
+        if not self.config.dfly_enable_confidence_head:
+            weights = {
+                k: v
+                for k, v in weights.items()
+                if not k.startswith(
+                    (
+                        "model.dfly_layers.confidence_head.",
+                        "language_model.dfly.confidence_head.",
+                    )
+                )
+            }
         self._sanitize_vision(weights)
         # mlx-vlm's FP8 transform already turned 2D block-FP8 linears into
         # MXFP8 when it ran; keep the routed experts in the same format then.

@@ -281,6 +281,8 @@ class ModelConfig(BaseModelConfig):
     dfly_logit_correction_intermediate_size: int | None = None
     dfly_logit_correction_rank: int = 128
     dfly_logit_correction_num_slots: int | None = None
+    dfly_enable_confidence_head: bool = False
+    dfly_confidence_head_with_lc: bool = False
     dfly_context_local_window: int | None = None
     dfly_attn_causal: bool = True
     dfly_enable_ihc: bool = False

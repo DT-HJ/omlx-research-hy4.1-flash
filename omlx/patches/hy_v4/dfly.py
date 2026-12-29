@@ -45,6 +45,8 @@ class DFlyConfig:
     logit_correction_width: int = 0
     logit_correction_rank: int = 0
     logit_correction_slots: int = 0
+    enable_confidence_head: bool = False
+    confidence_head_with_lc: bool = False
 
     @classmethod
     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
@@ -92,6 +94,8 @@ class DFlyConfig:
             ),
             logit_correction_rank=config.dfly_logit_correction_rank,
             logit_correction_slots=slots,
+            enable_confidence_head=config.dfly_enable_confidence_head,
+            confidence_head_with_lc=config.dfly_confidence_head_with_lc,
         )
 
 
@@ -254,11 +258,33 @@ class DFlyLogitCorrection(DFlyCorrection):
         if cfg.logit_correction_slots:
             self.slot_scale = mx.ones((cfg.logit_correction_slots,))
 
-    def __call__(self, hidden, previous, slot):
+    def forward_with_low_rank(self, hidden, previous, slot):
         low_rank = super().__call__(hidden, previous)
         if "slot_scale" in self:
             low_rank = low_rank * self.slot_scale[slot].astype(low_rank.dtype)
-        return self.out_proj(low_rank)
+        return self.out_proj(low_rank), low_rank
+
+    def __call__(self, hidden, previous, slot):
+        logits, _ = self.forward_with_low_rank(hidden, previous, slot)
+        return logits
+
+
+class DFlyConfidenceHead(nn.Module):
+    """Learned per-slot draft acceptance probability head."""
+
+    def __init__(self, args: TextConfig, cfg: DFlyConfig):
+        super().__init__()
+        self.with_lc = bool(cfg.confidence_head_with_lc and cfg.logit_correction)
+        in_dim = args.hidden_size + (cfg.logit_correction_rank if self.with_lc else 0)
+        self.proj = nn.Linear(in_dim, 1, bias=True)
+
+    def __call__(self, hidden: mx.array, low_rank: mx.array | None = None) -> mx.array:
+        feat = (
+            mx.concatenate([hidden, low_rank.astype(hidden.dtype)], axis=-1)
+            if self.with_lc and low_rank is not None
+            else hidden
+        )
+        return mx.sigmoid(self.proj(feat).astype(mx.float32))[..., 0]
 
 
 class DFlyModel(nn.Module):
@@ -274,6 +300,8 @@ class DFlyModel(nn.Module):
             self.hidden_correction = DFlyCorrection(
                 args, correction_width, args.hidden_size
             )
+        if cfg.enable_confidence_head:
+            self.confidence_head = DFlyConfidenceHead(args, cfg)
 
     def block_hidden(self, embed, target_hidden, bonus, start, histories, width):
         """Final-normed hidden of the block ``[bonus, MASK x (width - 1)]``.
@@ -299,8 +327,22 @@ class DFlyModel(nn.Module):
         prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
         return hidden + self.hidden_correction(hidden, prev.astype(hidden.dtype))
 
+    def correct_logits_with_confidence(self, embed, hidden, previous, slot, logits):
+        """Return corrected logits and optional learned acceptance probability."""
+        prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
+        residual, low_rank = self.logit_correction.forward_with_low_rank(
+            hidden, prev.astype(hidden.dtype), slot
+        )
+        conf = (
+            self.confidence_head(hidden, low_rank)
+            if "confidence_head" in self
+            else None
+        )
+        return logits + residual.astype(logits.dtype), conf
+
     def correct_logits(self, embed, hidden, previous, slot, logits):
         """Logits of one draft slot corrected with its previous token."""
-        prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
-        residual = self.logit_correction(hidden, prev.astype(hidden.dtype), slot)
-        return logits + residual.astype(logits.dtype)
+        corrected, _ = self.correct_logits_with_confidence(
+            embed, hidden, previous, slot, logits
+        )
+        return corrected

@@ -16,7 +16,7 @@ from ...oqh.modules import OqhAffineSwitchLinear
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
-from ..deepseek_v41.mtp import AcceptanceDepthController
+from ..deepseek_v41.mtp import AcceptanceDepthController, ConfidenceCut
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
 from . import exact, verify_dispatch
 from . import kernels as hc_kernels
@@ -344,6 +344,15 @@ def set_dspark_verify_armed(flag: bool) -> None:
     verify_dispatch.set_armed(flag)
 
 
+class _DraftBlock(tuple):
+    """2-tuple ``(rows, base)`` carrying per-slot learned confidences."""
+
+    def __new__(cls, rows, base, confs=None):
+        obj = super().__new__(cls, (rows, base))
+        obj.confs = confs
+        return obj
+
+
 class LanguageModel(nn.Module):
     """Hy4 text model, also the embedded-drafter host for oMLX's MTP loop.
 
@@ -369,7 +378,13 @@ class LanguageModel(nn.Module):
         self.media_token_ids = (120120, 120124)
         # Not an array attribute, which nn.Module would count as a parameter.
         self._position_delta = SimpleNamespace(value=None)
+        self._omlx_confidence_cut_threshold: float | None = None
         self.configure_mtp(False)
+
+    def configure_confidence_cut(self, threshold: float | None) -> None:
+        self._omlx_confidence_cut_threshold = (
+            None if threshold is None else float(threshold)
+        )
 
     def configure_mtp(self, enabled: bool, depth: int = 5) -> None:
         """Arm DFly2 drafting (only when the drafter is attached)."""
@@ -396,6 +411,16 @@ class LanguageModel(nn.Module):
 
     def make_mtp_depth_controller(self, depth):
         return AcceptanceDepthController(depth)
+
+    def make_mtp_depth_sizer(self, gen_batch, depth):
+        threshold = self._omlx_confidence_cut_threshold
+        if (
+            threshold is None
+            or "dfly" not in self
+            or "confidence_head" not in self.dfly
+        ):
+            return None
+        return ConfidenceCut(threshold, depth)
 
     def dspark_append_context(self, hidden_rows, cache, **_):
         """DFly2 reads the target's caches directly; there is nothing to append."""
@@ -471,7 +496,9 @@ class LanguageModel(nn.Module):
         rows = dfly.block_hidden(
             self.model.embed_tokens, hidden, anchor, start, histories, depth + skip
         )[:, skip:]
-        return rows, self.project(rows, dfly) if dfly.cfg.logit_correction else None
+        base = self.project(rows, dfly) if dfly.cfg.logit_correction else None
+        confs = {} if "confidence_head" in dfly else None
+        return _DraftBlock(rows, base, confs)
 
     def dspark_forward(self, hidden_rows, anchor, cache, *, draft_length=None):
         """Final-normed rows of one draft block and, for DFly2.1, their base logits.
@@ -513,10 +540,25 @@ class LanguageModel(nn.Module):
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
         rows, base = block
+        confs = getattr(block, "confs", None)
         embed, hidden = self.model.embed_tokens, rows[:, index]
         if base is None:
             return self.project(self.dfly.correct(embed, hidden, previous), self.dfly)
-        return self.dfly.correct_logits(embed, hidden, previous, index, base[:, index])
+        if confs is None:
+            return self.dfly.correct_logits(
+                embed, hidden, previous, index, base[:, index]
+            )
+        logits, conf = self.dfly.correct_logits_with_confidence(
+            embed, hidden, previous, index, base[:, index]
+        )
+        confs[index] = conf
+        return logits
+
+    def dspark_block_confidence(self, block):
+        confs = getattr(block, "confs", None)
+        if not confs:
+            return None
+        return mx.concatenate([confs[i] for i in sorted(confs)], axis=0)
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
