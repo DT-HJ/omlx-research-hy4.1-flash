@@ -27,7 +27,7 @@ import mlx.nn as nn
 from mlx_lm.models.mla import MultiLinear
 
 from .config import ModelConfig, TextConfig
-from .dfly_sparse import SparseHistory, attend_dfly_sparse
+from .dfly_sparse import SparseHistory, SparseInt8History, attend_dfly_sparse
 
 
 @dataclass
@@ -148,15 +148,25 @@ class DFlyAttention(nn.Module):
         q_latent = self.embed_q(q_nope)
         sinks = self.learnable_sink_param.astype(x.dtype)
         out = None
-        if isinstance(history, SparseHistory):
+        if isinstance(history, (SparseHistory, SparseInt8History)):
             out = attend_dfly_sparse(
                 q_latent, q_pe, history, latent, k_pe, sinks, self.scale
             )
             if out is None:
-                hist_latent, hist_pe, index, first, end = history
-                valid = (index >= first) & (index < end)
-                safe = mx.maximum(mx.minimum(index, end - 1), first)
-                history = (hist_latent[:, :, safe], hist_pe[:, :, safe], valid)
+                if isinstance(history, SparseInt8History):
+                    q_hist, scales, hist_pe, index, first, end = history
+                    valid = (index >= first) & (index < end)
+                    safe = mx.maximum(mx.minimum(index, end - 1), first)
+                    lat_sel = (
+                        q_hist[:, :, safe].astype(mx.float32)
+                        * scales[:, :, safe].astype(mx.float32)
+                    ).astype(latent.dtype)
+                    history = (lat_sel, hist_pe[:, :, safe], valid)
+                else:
+                    hist_latent, hist_pe, index, first, end = history
+                    valid = (index >= first) & (index < end)
+                    safe = mx.maximum(mx.minimum(index, end - 1), first)
+                    history = (hist_latent[:, :, safe], hist_pe[:, :, safe], valid)
         if out is None:
             hist_latent, hist_pe, hist_valid = history
             latent = mx.concatenate([hist_latent.astype(latent.dtype), latent], axis=2)

@@ -491,10 +491,17 @@ class LanguageModel(nn.Module):
                 return None
             index = mx.take(topk, row, axis=0).reshape(2048)
             if isinstance(kv, MLALatentInt8Cache):
-                valid = (index >= first) & (index < end)
-                safe = mx.maximum(mx.minimum(index, end - 1), first)
-                lat_sel, pe_sel = kv.gather_slots(safe)
-                histories.append((lat_sel, pe_sel, valid))
+                if dfly_sparse.available() and kv.scales is not None:
+                    histories.append(
+                        dfly_sparse.SparseInt8History(
+                            kv.keys, kv.scales, kv.values, index, first, end
+                        )
+                    )
+                else:
+                    valid = (index >= first) & (index < end)
+                    safe = mx.maximum(mx.minimum(index, end - 1), first)
+                    lat_sel, pe_sel = kv.gather_slots(safe)
+                    histories.append((lat_sel, pe_sel, valid))
             elif dfly_sparse.available():
                 histories.append(
                     dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)
@@ -558,10 +565,17 @@ class LanguageModel(nn.Module):
                 continue
             index = topk[0, 0, pick]
             if isinstance(kv, MLALatentInt8Cache):
-                valid = (index >= first) & (index < end)
-                safe = mx.clip(index, first, end - 1)
-                lat_sel, pe_sel = kv.gather_slots(safe)
-                histories.append((lat_sel, pe_sel, valid))
+                if dfly_sparse.available() and kv.scales is not None:
+                    histories.append(
+                        dfly_sparse.SparseInt8History(
+                            kv.keys, kv.scales, kv.values, index, first, end
+                        )
+                    )
+                else:
+                    valid = (index >= first) & (index < end)
+                    safe = mx.clip(index, first, end - 1)
+                    lat_sel, pe_sel = kv.gather_slots(safe)
+                    histories.append((lat_sel, pe_sel, valid))
             elif dfly_sparse.available():
                 histories.append(
                     dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)

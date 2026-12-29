@@ -42,6 +42,21 @@ class SparseHistory(NamedTuple):
     end: int | mx.array
 
 
+class SparseInt8History(NamedTuple):
+    """Un-gathered INT8 target MLA cache reference for one DFly layer.
+
+    ``q_latent`` is ``[1, 1, N, 512]`` int8, ``scales`` is ``[1, 1, N, 1]``
+    per-token scale, and ``k_pe`` is ``[1, 1, N, 64]`` in the query dtype.
+    """
+
+    q_latent: mx.array
+    scales: mx.array
+    k_pe: mx.array
+    index: mx.array
+    first: int | mx.array
+    end: int | mx.array
+
+
 _HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -166,8 +181,10 @@ _SOURCE = r"""
         }
     };
 
-    auto k_ptr_lat = [&](int kp) -> const device T* {
-        if (kp <= -2) return own_latent + ulong(-2 - kp) * D;
+    auto k_ptr_lat_own = [&](int kp) -> const device T* {
+        return own_latent + ulong(-2 - kp) * D;
+    };
+    auto k_ptr_lat_hist = [&](int kp) -> const device KT* {
         return hist_latent + ulong(max(kp, 0)) * D;
     };
     auto k_ptr_pe = [&](int kp) -> const device T* {
@@ -199,32 +216,83 @@ _SOURCE = r"""
         for (short e = 0; e < 16; ++e) sc[e] = 0.0f;
 
         if (j4 * 32 < tile_keys) {
-            const device T* kr[2][2];
             const device T* pr[2][2];
+            int kps_m[2][2];
             for (short tn = 0; tn < 2; ++tn) {
                 for (short i = 0; i < 2; ++i) {
                     const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
-                    kr[tn][i] = k_ptr_lat(kp) + fn;
+                    kps_m[tn][i] = kp;
                     pr[tn][i] = k_ptr_pe(kp) + fn;
                 }
             }
-            _Pragma("clang loop unroll_count(4)")
-            for (short kk = 0; kk < D; kk += 16) {
-                vec<T, 4> qv0 = q_ok0 ? *(const device vec<T, 4>*)(qr0 + kk) : vec<T, 4>(T(0));
-                vec<T, 4> qv1 = q_ok1 ? *(const device vec<T, 4>*)(qr1 + kk) : vec<T, 4>(T(0));
-                for (short j = 0; j < 4; ++j) {
-                    qa[j] = qv0[j];
-                    qa[4 + j] = qv1[j];
-                }
+            if (is_own) {
+                const device T* kr[2][2];
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
-                        vec<T, 4> kv = *(const device vec<T, 4>*)(kr[tn][i] + kk);
+                        const int kp = kps_m[tn][i];
+                        kr[tn][i] = (kp <= -2 ? k_ptr_lat_own(kp) : own_latent) + fn;
+                    }
+                }
+                _Pragma("clang loop unroll_count(4)")
+                for (short kk = 0; kk < D; kk += 16) {
+                    vec<T, 4> qv0 = q_ok0 ? *(const device vec<T, 4>*)(qr0 + kk) : vec<T, 4>(T(0));
+                    vec<T, 4> qv1 = q_ok1 ? *(const device vec<T, 4>*)(qr1 + kk) : vec<T, 4>(T(0));
+                    for (short j = 0; j < 4; ++j) {
+                        qa[j] = qv0[j];
+                        qa[4 + j] = qv1[j];
+                    }
+                    for (short tn = 0; tn < 2; ++tn) {
+                        for (short i = 0; i < 2; ++i) {
+                            vec<T, 4> kv = *(const device vec<T, 4>*)(kr[tn][i] + kk);
+                            for (short j = 0; j < 4; ++j) {
+                                kb[tn * 8 + i * 4 + j] = kv[j];
+                            }
+                        }
+                    }
+                    qk_op.run(qa, kb, sc);
+                }
+            } else {
+                const device KT* kr[2][2];
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short i = 0; i < 2; ++i) {
+                        kr[tn][i] = k_ptr_lat_hist(kps_m[tn][i]) + fn;
+                    }
+                }
+                _Pragma("clang loop unroll_count(4)")
+                for (short kk = 0; kk < D; kk += 16) {
+                    vec<T, 4> qv0 = q_ok0 ? *(const device vec<T, 4>*)(qr0 + kk) : vec<T, 4>(T(0));
+                    vec<T, 4> qv1 = q_ok1 ? *(const device vec<T, 4>*)(qr1 + kk) : vec<T, 4>(T(0));
+                    for (short j = 0; j < 4; ++j) {
+                        qa[j] = qv0[j];
+                        qa[4 + j] = qv1[j];
+                    }
+                    for (short tn = 0; tn < 2; ++tn) {
+                        for (short i = 0; i < 2; ++i) {
+                            if (QUANT) {
+                                vec<char, 4> qkv = *(const device vec<char, 4>*)(kr[tn][i] + kk);
+                                for (short j = 0; j < 4; ++j) {
+                                    kb[tn * 8 + i * 4 + j] = T(float(qkv[j]));
+                                }
+                            } else {
+                                vec<T, 4> kv = *(const device vec<T, 4>*)(kr[tn][i] + kk);
+                                for (short j = 0; j < 4; ++j) {
+                                    kb[tn * 8 + i * 4 + j] = kv[j];
+                                }
+                            }
+                        }
+                    }
+                    qk_op.run(qa, kb, sc);
+                }
+                if (QUANT) {
+                    for (short tn = 0; tn < 2; ++tn) {
                         for (short j = 0; j < 4; ++j) {
-                            kb[tn * 8 + i * 4 + j] = kv[j];
+                            const int kp = sel[buf][j4 * 32 + tn * 16 + fn + j];
+                            const float ks = (kp >= 0) ? float(hist_scales[kp]) : 0.0f;
+                            sc[tn * 8 + j] *= ks;
+                            sc[tn * 8 + 4 + j] *= ks;
                         }
                     }
                 }
-                qk_op.run(qa, kb, sc);
             }
             for (short kk = 0; kk < DP; kk += 16) {
                 vec<T, 4> qv0 = q_ok0 ? *(const device vec<T, 4>*)(qp0 + kk) : vec<T, 4>(T(0));
@@ -338,29 +406,68 @@ _SOURCE = r"""
             }
             const int kp0 = sel[buf][ks * 16 + fm];
             const int kp1 = sel[buf][ks * 16 + fm + 8];
-            const device T* v0 = k_ptr_lat(kp0) + j4 * 128 + fn;
-            const device T* v1 = k_ptr_lat(kp1) + j4 * 128 + fn;
-            for (short np = 0; np < 4; ++np) {
-                for (short tn = 0; tn < 2; ++tn) {
-                    vec<T, 4> vv0 = *(const device vec<T, 4>*)(v0 + np * 32 + tn * 16);
-                    vec<T, 4> vv1 = *(const device vec<T, 4>*)(v1 + np * 32 + tn * 16);
-                    for (short j = 0; j < 4; ++j) {
-                        pb[tn * 8 + j] = vv0[j];
-                        pb[tn * 8 + 4 + j] = vv1[j];
+            if (is_own) {
+                const device T* v0 = (kp0 <= -2 ? k_ptr_lat_own(kp0) : own_latent) + j4 * 128 + fn;
+                const device T* v1 = (kp1 <= -2 ? k_ptr_lat_own(kp1) : own_latent) + j4 * 128 + fn;
+                for (short np = 0; np < 4; ++np) {
+                    for (short tn = 0; tn < 2; ++tn) {
+                        vec<T, 4> vv0 = *(const device vec<T, 4>*)(v0 + np * 32 + tn * 16);
+                        vec<T, 4> vv1 = *(const device vec<T, 4>*)(v1 + np * 32 + tn * 16);
+                        for (short j = 0; j < 4; ++j) {
+                            pb[tn * 8 + j] = vv0[j];
+                            pb[tn * 8 + 4 + j] = vv1[j];
+                        }
+                    }
+                    if (np == 0) {
+                        pv_op.run(pa, pb, o0);
+                        pv_op.run(pm, pb, o0);
+                    } else if (np == 1) {
+                        pv_op.run(pa, pb, o1);
+                        pv_op.run(pm, pb, o1);
+                    } else if (np == 2) {
+                        pv_op.run(pa, pb, o2);
+                        pv_op.run(pm, pb, o2);
+                    } else {
+                        pv_op.run(pa, pb, o3);
+                        pv_op.run(pm, pb, o3);
                     }
                 }
-                if (np == 0) {
-                    pv_op.run(pa, pb, o0);
-                    pv_op.run(pm, pb, o0);
-                } else if (np == 1) {
-                    pv_op.run(pa, pb, o1);
-                    pv_op.run(pm, pb, o1);
-                } else if (np == 2) {
-                    pv_op.run(pa, pb, o2);
-                    pv_op.run(pm, pb, o2);
-                } else {
-                    pv_op.run(pa, pb, o3);
-                    pv_op.run(pm, pb, o3);
+            } else {
+                const device KT* v0 = k_ptr_lat_hist(kp0) + j4 * 128 + fn;
+                const device KT* v1 = k_ptr_lat_hist(kp1) + j4 * 128 + fn;
+                const T s0 = (QUANT && kp0 >= 0) ? T(float(hist_scales[kp0])) : T(1);
+                const T s1 = (QUANT && kp1 >= 0) ? T(float(hist_scales[kp1])) : T(1);
+                for (short np = 0; np < 4; ++np) {
+                    for (short tn = 0; tn < 2; ++tn) {
+                        if (QUANT) {
+                            vec<char, 4> qv0 = *(const device vec<char, 4>*)(v0 + np * 32 + tn * 16);
+                            vec<char, 4> qv1 = *(const device vec<char, 4>*)(v1 + np * 32 + tn * 16);
+                            for (short j = 0; j < 4; ++j) {
+                                pb[tn * 8 + j] = T(float(qv0[j])) * s0;
+                                pb[tn * 8 + 4 + j] = T(float(qv1[j])) * s1;
+                            }
+                        } else {
+                            vec<T, 4> vv0 = *(const device vec<T, 4>*)(v0 + np * 32 + tn * 16);
+                            vec<T, 4> vv1 = *(const device vec<T, 4>*)(v1 + np * 32 + tn * 16);
+                            for (short j = 0; j < 4; ++j) {
+                                pb[tn * 8 + j] = vv0[j];
+                                pb[tn * 8 + 4 + j] = vv1[j];
+                            }
+                        }
+                    }
+                    if (np == 0) {
+                        pv_op.run(pa, pb, o0);
+                        pv_op.run(pm, pb, o0);
+                    } else if (np == 1) {
+                        pv_op.run(pa, pb, o1);
+                        pv_op.run(pm, pb, o1);
+                    } else if (np == 2) {
+                        pv_op.run(pa, pb, o2);
+                        pv_op.run(pm, pb, o2);
+                    } else {
+                        pv_op.run(pa, pb, o3);
+                        pv_op.run(pm, pb, o3);
+                    }
                 }
             }
         }
@@ -446,6 +553,7 @@ def _get_kernels():
                 "q_latent",
                 "q_pe",
                 "hist_latent",
+                "hist_scales",
                 "hist_pe",
                 "own_latent",
                 "own_pe",
@@ -483,21 +591,27 @@ def _as_index_scalar(value: int | mx.array) -> mx.array:
 def attend_dfly_sparse(
     q_latent: mx.array,
     q_pe: mx.array,
-    history: SparseHistory,
+    history: SparseHistory | SparseInt8History,
     own_latent: mx.array,
     own_pe: mx.array,
     sinks: mx.array,
     scale: float,
 ) -> mx.array | None:
-    """Attend one DFly draft block over un-gathered target KV + causal own keys."""
+    """Attend one DFly draft block over un-gathered BF16/FP16 or INT8 target KV."""
     if not available():
         return None
-    hist_latent, hist_pe, index, first, end = history
+    is_int8 = isinstance(history, SparseInt8History)
+    if is_int8:
+        hist_latent, hist_scales, hist_pe, index, first, end = history
+    else:
+        hist_latent, hist_pe, index, first, end = history
+        hist_scales = mx.zeros((1,), dtype=mx.bfloat16)
     dtype = q_latent.dtype
     if (
         dtype not in (mx.bfloat16, mx.float16)
         or q_pe.dtype != dtype
-        or hist_latent.dtype != dtype
+        or (hist_latent.dtype != mx.int8 if is_int8 else hist_latent.dtype != dtype)
+        or (is_int8 and hist_scales.dtype not in (mx.bfloat16, mx.float16, mx.float32))
         or hist_pe.dtype != dtype
         or own_latent.dtype != dtype
         or own_pe.dtype != dtype
@@ -505,6 +619,7 @@ def attend_dfly_sparse(
         or q_latent.ndim != 4
         or q_pe.ndim != 4
         or hist_latent.ndim != 4
+        or (is_int8 and hist_scales.ndim != 4)
         or hist_pe.ndim != 4
         or own_latent.ndim != 4
         or own_pe.ndim != 4
@@ -521,6 +636,7 @@ def attend_dfly_sparse(
         or q_pe.shape != (1, heads, width, _D_PE)
         or hist_latent.shape[:2] != (1, 1)
         or hist_latent.shape[3] != _D_LATENT
+        or (is_int8 and hist_scales.shape != (1, 1, hist_latent.shape[2], 1))
         or hist_pe.shape != (1, 1, hist_latent.shape[2], _D_PE)
         or own_latent.shape != (1, 1, width, _D_LATENT)
         or own_pe.shape != (1, 1, width, _D_PE)
@@ -543,6 +659,7 @@ def attend_dfly_sparse(
         mx.contiguous(q_latent),
         mx.contiguous(q_pe),
         hist_latent,
+        hist_scales,
         hist_pe,
         mx.contiguous(own_latent),
         mx.contiguous(own_pe),
@@ -555,6 +672,8 @@ def attend_dfly_sparse(
     ]
     template = [
         ("T", dtype),
+        ("KT", mx.int8 if is_int8 else dtype),
+        ("QUANT", 1 if is_int8 else 0),
         ("PT", partial_dtype),
         ("HEADS", heads),
         ("RPACK", rpack),

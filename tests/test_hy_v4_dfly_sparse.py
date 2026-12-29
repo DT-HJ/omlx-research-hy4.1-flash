@@ -187,3 +187,52 @@ def test_dfly_attention_falls_back_when_sparse_kernel_unavailable(monkeypatch):
     out_dense = attn(x, 64, dense)
     mx.eval(out_sparse, out_dense)
     assert mx.array_equal(out_sparse, out_dense).item()
+
+
+@needs_nax
+@pytest.mark.parametrize(
+    ("width", "dtype", "heads", "topk"),
+    [
+        (2, mx.bfloat16, 32, 2048),
+        (4, mx.bfloat16, 32, 2048),
+        (8, mx.bfloat16, 32, 2048),
+        (5, mx.float16, 32, 2048),
+        (4, mx.bfloat16, 32, 200),
+    ],
+)
+def test_dfly_sparse_int8_matches_dequantized_reference(width, dtype, heads, topk):
+    from omlx.patches.hy_v4.latent_cache import (
+        dequantize_latent_int8,
+        quantize_latent_int8,
+    )
+
+    mx.random.seed(300 + width + topk)
+    capacity = 4096
+    scale = 256**-0.5
+    q_lat = (mx.random.normal((1, heads, width, 512)) * 0.5).astype(dtype)
+    q_pe = (mx.random.normal((1, heads, width, 64)) * 0.5).astype(dtype)
+    hist_lat = (mx.random.normal((1, 1, capacity, 512)) * 0.5).astype(mx.bfloat16)
+    q_codes, scales = quantize_latent_int8(hist_lat)
+    hist_deq = dequantize_latent_int8(q_codes, scales, dtype=dtype)
+    hist_pe = (mx.random.normal((1, 1, capacity, 64)) * 0.5).astype(dtype)
+    own_lat = (mx.random.normal((1, 1, width, 512)) * 0.5).astype(dtype)
+    own_pe = (mx.random.normal((1, 1, width, 64)) * 0.5).astype(dtype)
+    sinks = (mx.random.normal((heads,)) * 0.5).astype(dtype)
+    index = mx.random.randint(-50, capacity + 50, (topk,), dtype=mx.int32)
+    first, end = mx.array([40], dtype=mx.int32), mx.array([capacity - 30], dtype=mx.int32)
+    history = dfly_sparse.SparseInt8History(q_codes, scales, hist_pe, index, first, end)
+
+    actual = dfly_sparse.attend_dfly_sparse(
+        q_lat, q_pe, history, own_lat, own_pe, sinks, scale
+    )
+    assert actual is not None
+    expected = _reference_attention(
+        q_lat, q_pe, hist_deq, hist_pe, own_lat, own_pe, index, first, end, sinks, scale
+    )
+    mx.eval(actual, expected)
+    assert actual.shape == expected.shape
+    assert actual.dtype == dtype
+    assert bool(mx.all(mx.isfinite(actual)))
+    max_abs = float(mx.max(mx.abs(actual.astype(mx.float32) - expected.astype(mx.float32))))
+    tol = 2e-3 if dtype == mx.bfloat16 else 5e-4
+    assert max_abs <= tol
