@@ -59,6 +59,7 @@ _SOURCE = """
     const float scale_log2 = scale[0] * 1.44269504088896341f;
     const int qi = int(threadgroup_position_in_grid.x);
     const int hh = int(threadgroup_position_in_grid.y);
+__BATCH_SETUP__
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint tid = sg * 32 + lane;
@@ -112,15 +113,15 @@ _SOURCE = """
     float m_run[2] = {-FLT_MAX, -FLT_MAX};
     float l_run[2] = {0.0f, 0.0f};
 __SINK_INIT__
-    const device T* qr0 = q + (ulong(head0 + fm) * L + qi) * D + fn;
-    const device T* qr1 = q + (ulong(head0 + fm + 8) * L + qi) * D + fn;
-__PE_SETUP__    const device int32_t* idx_row = idx + ulong(qi) * TOPK;
+    const device T* qr0 = q_b + (ulong(head0 + fm) * L + qi) * D + fn;
+    const device T* qr1 = q_b + (ulong(head0 + fm + 8) * L + qi) * D + fn;
+__PE_SETUP__    const device int32_t* idx_row = idx_b + ulong(qi) * TOPK;
 
     auto stage = [&](int t, int b) {
         if (tid < uint(BK)) {
             const int slot = t * BK + int(tid);
             int kp = slot < TOPK ? int(idx_row[slot]) : -1;
-            if (kp < 0 || kp >= Kn || kp > q_abs) {
+            if (kp < min_kp || kp >= Kn || kp > q_abs) {
                 kp = -1;
             }
             sel[b][tid] = kp;
@@ -157,28 +158,7 @@ __PE_SETUP__    const device int32_t* idx_row = idx + ulong(qi) * TOPK;
             sc[e] = 0.0f;
         }
         if (j4 * 32 < tile_keys) {
-            const device T* kr[2][2];
-            for (short tn = 0; tn < 2; ++tn) {
-                for (short i = 0; i < 2; ++i) {
-                    const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
-                    kr[tn][i] = kv + ulong(max(kp, 0)) * D + fn;
-                }
-            }
-            _Pragma("clang loop unroll_count(4)")
-            for (short kk = 0; kk < D; kk += 16) {
-                for (short j = 0; j < 4; ++j) {
-                    qa[j] = qr0[kk + j];
-                    qa[4 + j] = qr1[kk + j];
-                }
-                for (short tn = 0; tn < 2; ++tn) {
-                    for (short i = 0; i < 2; ++i) {
-                        for (short j = 0; j < 4; ++j) {
-                            kb[tn * 8 + i * 4 + j] = kr[tn][i][kk + j];
-                        }
-                    }
-                }
-                qk_op.run(qa, kb, sc);
-            }
+__QK_LOOP__
 __PE_QK__        }
         bool ok[2][4];
         for (short tn = 0; tn < 2; ++tn) {
@@ -277,34 +257,12 @@ __PE_QK__        }
             }
             const int kp0 = sel[buf][ks * 16 + fm];
             const int kp1 = sel[buf][ks * 16 + fm + 8];
-            const device T* v0 = kv + ulong(max(kp0, 0)) * D + j4 * 128 + fn;
-            const device T* v1 = kv + ulong(max(kp1, 0)) * D + j4 * 128 + fn;
-            for (short np = 0; np < 4; ++np) {
-                for (short tn = 0; tn < 2; ++tn) {
-                    for (short j = 0; j < 4; ++j) {
-                        pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
-                        pb[tn * 8 + 4 + j] = v1[np * 32 + tn * 16 + j];
-                    }
-                }
-                if (np == 0) {
-                    pv_op.run(pa, pb, o0);
-                    pv_op.run(pm, pb, o0);
-                } else if (np == 1) {
-                    pv_op.run(pa, pb, o1);
-                    pv_op.run(pm, pb, o1);
-                } else if (np == 2) {
-                    pv_op.run(pa, pb, o2);
-                    pv_op.run(pm, pb, o2);
-                } else {
-                    pv_op.run(pa, pb, o3);
-                    pv_op.run(pm, pb, o3);
-                }
-            }
+__PV_LOOP__
         }
     }
 
     for (short i = 0; i < 2; ++i) {
-        device T* orow = out + (ulong(head0 + fm + i * 8) * L + qi) * D + j4 * 128 + fn;
+        device T* orow = out_b + (ulong(head0 + fm + i * 8) * L + qi) * D + j4 * 128 + fn;
         const float denom = l_run[i] > 0.0f ? l_run[i] : 1.0f;
         for (short tn = 0; tn < 2; ++tn) {
             for (short j = 0; j < 4; ++j) {
@@ -330,15 +288,15 @@ _SINK_INIT = """\
 """
 _PE_SETUP = """\
     constexpr int DP = 64;
-    const device T* qp0 = q_pe + (ulong(head0 + fm) * L + qi) * DP + fn;
-    const device T* qp1 = q_pe + (ulong(head0 + fm + 8) * L + qi) * DP + fn;
+    const device T* qp0 = q_pe_b + (ulong(head0 + fm) * L + qi) * DP + fn;
+    const device T* qp1 = q_pe_b + (ulong(head0 + fm + 8) * L + qi) * DP + fn;
 """
 _PE_QK = """\
             const device T* pr[2][2];
             for (short tn = 0; tn < 2; ++tn) {
                 for (short i = 0; i < 2; ++i) {
                     const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
-                    pr[tn][i] = k_pe + ulong(max(kp, 0)) * DP + fn;
+                    pr[tn][i] = k_pe_b + ulong(max(kp, 0)) * DP + fn;
                 }
             }
             for (short kk = 0; kk < DP; kk += 16) {
@@ -356,36 +314,201 @@ _PE_QK = """\
                 qk_op.run(qa, kb, sc);
             }
 """
+_BATCH_PLAIN = """\
+    const int min_kp = 0;
+    const device T* q_b = q;
+    const device T* kv_b = kv;
+    const device int32_t* idx_b = idx;
+    device T* out_b = out;
+    const device T* q_pe_b = q_pe;
+    const device T* k_pe_b = k_pe;
+"""
+_BATCH_PLAIN_NOROPE = """\
+    const int min_kp = 0;
+    const device T* q_b = q;
+    const device T* kv_b = kv;
+    const device int32_t* idx_b = idx;
+    device T* out_b = out;
+"""
+_BATCH_INT8 = """\
+    const int bi = int(threadgroup_position_in_grid.z);
+    const int H_TOT = params[4];
+    const int min_kp = max(0, int(left_pad[bi]));
+    const device T* q_b = q + ulong(bi) * ulong(H_TOT) * ulong(L) * D;
+    const device int8_t* kv_b = kv + ulong(bi) * ulong(Kn) * D;
+    const device bfloat16_t* sc_b = kv_scales + ulong(bi) * ulong(Kn);
+    const device int32_t* idx_b = idx + ulong(bi) * ulong(L) * TOPK;
+    device T* out_b = out + ulong(bi) * ulong(H_TOT) * ulong(L) * D;
+    const device T* q_pe_b = q_pe + ulong(bi) * ulong(H_TOT) * ulong(L) * 64;
+    const device T* k_pe_b = k_pe + ulong(bi) * ulong(Kn) * 64;
+"""
+_QK_PLAIN = """\
+            const device T* kr[2][2];
+            for (short tn = 0; tn < 2; ++tn) {
+                for (short i = 0; i < 2; ++i) {
+                    const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
+                    kr[tn][i] = kv_b + ulong(max(kp, 0)) * D + fn;
+                }
+            }
+            _Pragma("clang loop unroll_count(4)")
+            for (short kk = 0; kk < D; kk += 16) {
+                for (short j = 0; j < 4; ++j) {
+                    qa[j] = qr0[kk + j];
+                    qa[4 + j] = qr1[kk + j];
+                }
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short i = 0; i < 2; ++i) {
+                        for (short j = 0; j < 4; ++j) {
+                            kb[tn * 8 + i * 4 + j] = kr[tn][i][kk + j];
+                        }
+                    }
+                }
+                qk_op.run(qa, kb, sc);
+            }
+"""
+_QK_INT8 = """\
+            const device int8_t* kr[2][2];
+            for (short tn = 0; tn < 2; ++tn) {
+                for (short i = 0; i < 2; ++i) {
+                    const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
+                    kr[tn][i] = kv_b + ulong(max(kp, 0)) * D + fn;
+                }
+            }
+            _Pragma("clang loop unroll_count(4)")
+            for (short kk = 0; kk < D; kk += 16) {
+                vec<T, 4> qv0 = *(const device vec<T, 4>*)(qr0 + kk);
+                vec<T, 4> qv1 = *(const device vec<T, 4>*)(qr1 + kk);
+                for (short j = 0; j < 4; ++j) {
+                    qa[j] = qv0[j];
+                    qa[4 + j] = qv1[j];
+                }
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short i = 0; i < 2; ++i) {
+                        vec<char, 4> qkv = *(const device vec<char, 4>*)(kr[tn][i] + kk);
+                        for (short j = 0; j < 4; ++j) {
+                            kb[tn * 8 + i * 4 + j] = T(float(qkv[j]));
+                        }
+                    }
+                }
+                qk_op.run(qa, kb, sc);
+            }
+            for (short tn = 0; tn < 2; ++tn) {
+                for (short j = 0; j < 4; ++j) {
+                    const int kp = sel[buf][j4 * 32 + tn * 16 + fn + j];
+                    const float ks = kp >= 0 ? float(sc_b[kp]) : 0.0f;
+                    sc[tn * 8 + j] *= ks;
+                    sc[tn * 8 + 4 + j] *= ks;
+                }
+            }
+"""
+_PV_PLAIN = """\
+            const device T* v0 = kv_b + ulong(max(kp0, 0)) * D + j4 * 128 + fn;
+            const device T* v1 = kv_b + ulong(max(kp1, 0)) * D + j4 * 128 + fn;
+            for (short np = 0; np < 4; ++np) {
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short j = 0; j < 4; ++j) {
+                        pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
+                        pb[tn * 8 + 4 + j] = v1[np * 32 + tn * 16 + j];
+                    }
+                }
+                if (np == 0) {
+                    pv_op.run(pa, pb, o0);
+                    pv_op.run(pm, pb, o0);
+                } else if (np == 1) {
+                    pv_op.run(pa, pb, o1);
+                    pv_op.run(pm, pb, o1);
+                } else if (np == 2) {
+                    pv_op.run(pa, pb, o2);
+                    pv_op.run(pm, pb, o2);
+                } else {
+                    pv_op.run(pa, pb, o3);
+                    pv_op.run(pm, pb, o3);
+                }
+            }
+"""
+_PV_INT8 = """\
+            const device int8_t* v0 = kv_b + ulong(max(kp0, 0)) * D + j4 * 128 + fn;
+            const device int8_t* v1 = kv_b + ulong(max(kp1, 0)) * D + j4 * 128 + fn;
+            const T s0 = kp0 >= 0 ? T(float(sc_b[kp0])) : T(0);
+            const T s1 = kp1 >= 0 ? T(float(sc_b[kp1])) : T(0);
+            for (short np = 0; np < 4; ++np) {
+                for (short tn = 0; tn < 2; ++tn) {
+                    vec<char, 4> qv0 = *(const device vec<char, 4>*)(v0 + np * 32 + tn * 16);
+                    vec<char, 4> qv1 = *(const device vec<char, 4>*)(v1 + np * 32 + tn * 16);
+                    for (short j = 0; j < 4; ++j) {
+                        pb[tn * 8 + j] = T(float(qv0[j])) * s0;
+                        pb[tn * 8 + 4 + j] = T(float(qv1[j])) * s1;
+                    }
+                }
+                if (np == 0) {
+                    pv_op.run(pa, pb, o0);
+                    pv_op.run(pm, pb, o0);
+                } else if (np == 1) {
+                    pv_op.run(pa, pb, o1);
+                    pv_op.run(pm, pb, o1);
+                } else if (np == 2) {
+                    pv_op.run(pa, pb, o2);
+                    pv_op.run(pm, pb, o2);
+                } else {
+                    pv_op.run(pa, pb, o3);
+                    pv_op.run(pm, pb, o3);
+                }
+            }
+"""
 _D_PE = 64
 _KERNELS: dict = {}
 
 
-def _source(rope: bool, sinks: bool) -> str:
+def _source(rope: bool, sinks: bool, quant: bool = False) -> str:
+    batch_blk = _BATCH_INT8 if quant else (_BATCH_PLAIN if rope else _BATCH_PLAIN_NOROPE)
     return (
-        _SOURCE.replace("__SINK_INIT__", _SINK_INIT if sinks else "")
+        _SOURCE.replace("__BATCH_SETUP__", batch_blk)
+        .replace("__SINK_INIT__", _SINK_INIT if sinks else "")
         .replace("__PE_SETUP__", _PE_SETUP if rope else "")
+        .replace("__QK_LOOP__", _QK_INT8 if quant else _QK_PLAIN)
         .replace("__PE_QK__", _PE_QK if rope else "")
+        .replace("__PV_LOOP__", _PV_INT8 if quant else _PV_PLAIN)
     )
 
 
-def _kernel(rope: bool = False, sinks: bool = False):
-    if (rope, sinks) not in _KERNELS:
-        inputs = ["q", "kv", "idx", "params", "scale"]
-        if rope:
-            inputs += ["q_pe", "k_pe"]
-        if sinks:
-            inputs.append("sinks")
-        name = "omlx_glm_sparse_mla_nax_v2"
-        if rope:
-            name = "omlx_hy4_sparse_mla_nax" if sinks else "omlx_glm_dsa_sparse_mla_nax"
-        _KERNELS[rope, sinks] = mx.fast.metal_kernel(
+def _kernel(rope: bool = False, sinks: bool = False, quant: bool = False):
+    key = (rope, sinks, quant)
+    if key not in _KERNELS:
+        if quant:
+            inputs = [
+                "q",
+                "kv",
+                "kv_scales",
+                "idx",
+                "params",
+                "scale",
+                "q_pe",
+                "k_pe",
+                "sinks",
+                "left_pad",
+            ]
+            name = "omlx_hy4_sparse_mla_nax_int8"
+        else:
+            inputs = ["q", "kv", "idx", "params", "scale"]
+            if rope:
+                inputs += ["q_pe", "k_pe"]
+            if sinks:
+                inputs.append("sinks")
+            name = "omlx_glm_sparse_mla_nax_v2"
+            if rope:
+                name = (
+                    "omlx_hy4_sparse_mla_nax"
+                    if sinks
+                    else "omlx_glm_dsa_sparse_mla_nax"
+                )
+        _KERNELS[key] = mx.fast.metal_kernel(
             name=name,
             input_names=inputs,
             output_names=["out"],
             header=_HEADER,
-            source=_source(rope, sinks),
+            source=_source(rope, sinks, quant),
         )
-    return _KERNELS[rope, sinks]
+    return _KERNELS[key]
 
 
 @lru_cache(maxsize=1)
@@ -471,3 +594,84 @@ def sparse_mla_attention_nax(
         output_dtypes=[q_latent.dtype],
     )[0]
     return out[None]
+
+
+def sparse_mla_attention_nax_int8(
+    q_latent: mx.array,
+    q_codes: mx.array,
+    kv_scales: mx.array,
+    topk_indices: mx.array,
+    scale: float,
+    *,
+    q_pe: mx.array,
+    k_pe: mx.array,
+    sinks: mx.array,
+    left_padding: mx.array | None = None,
+) -> Optional[mx.array]:
+    """Causal sparse MLA reading INT8 latent KV + BF16 scales in place (B >= 1)."""
+    if not nax_sparse_mla_available():
+        return None
+    if (
+        q_latent.ndim != 4
+        or q_codes.ndim != 4
+        or kv_scales.ndim != 4
+        or topk_indices.ndim != 4
+        or q_pe.ndim != 4
+        or k_pe.ndim != 4
+        or q_codes.dtype != mx.int8
+        or kv_scales.dtype != mx.bfloat16
+        or q_latent.dtype not in (mx.float16, mx.bfloat16)
+        or q_latent.shape[0] != q_codes.shape[0]
+        or kv_scales.shape[:3] != q_codes.shape[:3]
+        or kv_scales.shape[3] != 1
+        or q_codes.shape[1] != 1
+        or topk_indices.shape[0] != q_latent.shape[0]
+        or topk_indices.shape[1] != 1
+        or q_latent.shape[-1] != _D_LATENT
+        or q_codes.shape[-1] != _D_LATENT
+        or q_latent.shape[1] % _HEADS_PER_GROUP != 0
+        or topk_indices.dtype not in (mx.int32, mx.uint32)
+    ):
+        return None
+    B, H, L, _ = q_latent.shape
+    K = q_codes.shape[2]
+    topk = topk_indices.shape[-1]
+    if (
+        L < 1
+        or K < L
+        or topk_indices.shape[2] != L
+        or topk < 1
+        or q_pe.shape != (B, H, L, _D_PE)
+        or k_pe.shape != (B, 1, K, _D_PE)
+        or sinks.shape != (H,)
+    ):
+        return None
+    idx = topk_indices[:, 0]
+    if idx.dtype != mx.int32:
+        idx = idx.astype(mx.int32)
+    lp = (
+        mx.zeros((B,), dtype=mx.int32)
+        if left_padding is None
+        else left_padding.astype(mx.int32).reshape(B)
+    )
+    params = mx.array([L, K, topk, K - L, H], dtype=mx.int32)
+    inputs = [
+        mx.contiguous(q_latent),
+        mx.contiguous(q_codes),
+        mx.contiguous(kv_scales),
+        mx.contiguous(idx),
+        params,
+        mx.array([scale], mx.float32),
+        mx.contiguous(q_pe.astype(q_latent.dtype)),
+        mx.contiguous(k_pe.astype(q_latent.dtype)),
+        mx.contiguous(sinks.astype(mx.float32)),
+        lp,
+    ]
+    return _kernel(True, True, True)(
+        inputs=inputs,
+        template=[("T", q_latent.dtype)],
+        grid=(L * 256, H // _HEADS_PER_GROUP, B),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, H, L, _D_LATENT)],
+        output_dtypes=[q_latent.dtype],
+    )[0]

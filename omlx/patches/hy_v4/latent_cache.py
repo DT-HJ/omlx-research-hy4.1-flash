@@ -3,11 +3,137 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import mlx.core as mx
 from mlx_lm.models.cache import _BaseCache, create_attention_mask
 
 _STEP = 256
 _EPS = 1e-12
+_D_LATENT = 512
+
+_RMSNORM_QUANT_SRC = r"""
+    constexpr int D = 512;
+    const uint tok = threadgroup_position_in_grid.x * SG_PER_TG + simdgroup_index_in_threadgroup;
+    if (tok >= uint(params[0])) return;
+    const uint lane = thread_index_in_simdgroup;
+    const device T* x_row = x + ulong(tok) * D;
+    const float eps_val = eps_arr[0];
+
+    float xv[16];
+    float ss = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        const uint idx = c * 128 + lane * 4;
+        const vec<T, 4> v = *(const device vec<T, 4>*)(x_row + idx);
+        for (int j = 0; j < 4; ++j) {
+            const float f = float(v[j]);
+            xv[c * 4 + j] = f;
+            ss += f * f;
+        }
+    }
+    ss = simd_sum(ss);
+    const float inv_rms = rsqrt(ss * (1.0f / float(D)) + eps_val);
+
+    float nv[16];
+    float amax = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        const uint idx = c * 128 + lane * 4;
+        const vec<WT, 4> w = *(const device vec<WT, 4>*)(weight + idx);
+        vec<T, 4> out_v;
+        for (int j = 0; j < 4; ++j) {
+            const T nt = T(xv[c * 4 + j] * inv_rms * float(w[j]));
+            const float nf = float(nt);
+            nv[c * 4 + j] = nf;
+            amax = max(amax, fabs(nf));
+            out_v[j] = nt;
+        }
+        if (EMIT_BF16) {
+            *(device vec<T, 4>*)(normed + ulong(tok) * D + idx) = out_v;
+        }
+    }
+    amax = simd_max(amax);
+    const bfloat16_t sc = bfloat16_t(amax * (1.0f / 127.0f));
+    const float inv_sc = 1.0f / max(float(sc), 1e-12f);
+    device int8_t* q_row = q_out + ulong(tok) * D;
+    for (int c = 0; c < 4; ++c) {
+        const uint idx = c * 128 + lane * 4;
+        vec<int8_t, 4> qv;
+        for (int j = 0; j < 4; ++j) {
+            qv[j] = int8_t(clamp(rint(nv[c * 4 + j] * inv_sc), -127.0f, 127.0f));
+        }
+        *(device vec<int8_t, 4>*)(q_row + idx) = qv;
+    }
+    if (lane == 0) {
+        sc_out[tok] = sc;
+    }
+"""
+
+
+@cache
+def _rmsnorm_quant_kernel():
+    return mx.fast.metal_kernel(
+        name="hy4_mla_rmsnorm_quant_int8",
+        input_names=["x", "weight", "eps_arr", "params"],
+        output_names=["q_out", "sc_out", "normed"],
+        source=_RMSNORM_QUANT_SRC,
+    )
+
+
+def rmsnorm_quant_latent_int8(
+    raw_latent: mx.array,
+    weight: mx.array,
+    eps: float,
+    *,
+    emit_bf16: bool = False,
+) -> tuple[mx.array, mx.array, mx.array | None]:
+    """Fused RMSNorm + per-token symmetric INT8 quant (optionally emitting BF16)."""
+    if (
+        mx.default_device() != mx.gpu
+        or raw_latent.shape[-1] != _D_LATENT
+        or raw_latent.dtype not in (mx.bfloat16, mx.float16)
+        or weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        x = mx.fast.rms_norm(raw_latent.astype(mx.float32), weight.astype(mx.float32), eps).astype(
+            raw_latent.dtype
+        )
+        codes, scale = quantize_latent_int8(x)
+        return codes, scale, (x if emit_bf16 else None)
+    orig_shape = raw_latent.shape
+    x_2d = mx.contiguous(raw_latent.reshape(-1, _D_LATENT))
+    n_tok = int(x_2d.shape[0])
+    if n_tok == 0:
+        q_empty = mx.zeros(orig_shape, dtype=mx.int8)
+        s_empty = mx.zeros((*orig_shape[:-1], 1), dtype=mx.bfloat16)
+        n_empty = mx.zeros(orig_shape, dtype=raw_latent.dtype) if emit_bf16 else None
+        return q_empty, s_empty, n_empty
+    sg_per_tg = 4 if n_tok >= 4 else 1
+    n_tg = (n_tok + sg_per_tg - 1) // sg_per_tg
+    threads = sg_per_tg * 32
+    q_out, sc_out, normed = _rmsnorm_quant_kernel()(
+        inputs=[
+            x_2d,
+            mx.contiguous(weight),
+            mx.array([float(eps)], dtype=mx.float32),
+            mx.array([n_tok], dtype=mx.int32),
+        ],
+        template=[
+            ("T", raw_latent.dtype),
+            ("WT", weight.dtype),
+            ("SG_PER_TG", sg_per_tg),
+            ("EMIT_BF16", 1 if emit_bf16 else 0),
+        ],
+        grid=(n_tg * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[
+            (n_tok, _D_LATENT),
+            (n_tok, 1),
+            (n_tok, _D_LATENT) if emit_bf16 else (1,),
+        ],
+        output_dtypes=[mx.int8, mx.bfloat16, raw_latent.dtype],
+    )
+    q_out = q_out.reshape(orig_shape)
+    sc_out = sc_out.reshape(*orig_shape[:-1], 1)
+    return q_out, sc_out, (normed.reshape(orig_shape) if emit_bf16 else None)
 
 
 def _align_up(value: int, step: int) -> int:
@@ -86,6 +212,33 @@ class MLALatentInt8Cache(_BaseCache):
         self._scales[:, :, prev:end, :] = scale
         self._k_pe[:, :, prev:end, :] = k_pe
         self.offset = end
+
+    def update_rmsnorm_quant(
+        self,
+        raw_latent: mx.array,
+        weight: mx.array,
+        eps: float,
+        k_pe: mx.array,
+        *,
+        emit_bf16: bool = False,
+    ) -> mx.array | None:
+        """Fused RMSNorm + INT8 quant append, optionally returning normed BF16."""
+        if raw_latent.shape[0] != 1:
+            raise ValueError(
+                f"MLALatentInt8Cache expects batch 1, got {raw_latent.shape[0]}"
+            )
+        length = raw_latent.shape[2]
+        prev = self.offset
+        end = prev + length
+        codes, scale, normed = rmsnorm_quant_latent_int8(
+            raw_latent, weight, eps, emit_bf16=emit_bf16
+        )
+        self._ensure_capacity(end, raw_latent.shape[-1], k_pe.shape[-1], k_pe.dtype)
+        self._q_latent[:, :, prev:end, :] = codes
+        self._scales[:, :, prev:end, :] = scale
+        self._k_pe[:, :, prev:end, :] = k_pe
+        self.offset = end
+        return normed
 
     def dequant_all(self, dtype: mx.Dtype | None = None) -> tuple[mx.array, mx.array]:
         out_dtype = self._k_pe.dtype if dtype is None else dtype
@@ -299,6 +452,29 @@ class BatchMLALatentInt8Cache(_BaseCache):
         self._k_pe[:, :, prev:end, :] = k_pe
         self._idx = end
         self.offset = self.offset + length
+
+    def update_rmsnorm_quant(
+        self,
+        raw_latent: mx.array,
+        weight: mx.array,
+        eps: float,
+        k_pe: mx.array,
+        *,
+        emit_bf16: bool = False,
+    ) -> mx.array | None:
+        b, _, length, lat_d = raw_latent.shape
+        prev = self._idx
+        end = prev + length
+        codes, scale, normed = rmsnorm_quant_latent_int8(
+            raw_latent, weight, eps, emit_bf16=emit_bf16
+        )
+        self._ensure_capacity(end, b, lat_d, k_pe.shape[-1], k_pe.dtype)
+        self._q_latent[:, :, prev:end, :] = codes
+        self._scales[:, :, prev:end, :] = scale
+        self._k_pe[:, :, prev:end, :] = k_pe
+        self._idx = end
+        self.offset = self.offset + length
+        return normed
 
     def dequant_all(self, dtype: mx.Dtype | None = None) -> tuple[mx.array, mx.array]:
         out_dtype = self._k_pe.dtype if dtype is None else dtype

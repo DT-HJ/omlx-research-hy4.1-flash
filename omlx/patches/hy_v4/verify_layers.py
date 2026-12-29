@@ -321,7 +321,7 @@ class LayerStack:
         if sliding:
             streams, prepared = graph(*args, q, qp, keys, values, mask, sinks)
         elif quant_kv:
-            if topk is not None and q.shape[0] == 1:
+            if topk is not None:
                 attended = attn._attend_quant_selected(q, qp, kv, topk, mask, sinks)
             else:
                 qkeys, qvalues = kv.dequant_all(dtype=q.dtype)

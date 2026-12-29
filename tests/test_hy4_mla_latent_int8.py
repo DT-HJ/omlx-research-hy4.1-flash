@@ -222,3 +222,138 @@ def test_verify_sparse_int8_matches_dequantized_reference():
     mx.eval(ref, got)
     assert got.shape == ref.shape and got.dtype == ref.dtype
     assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2).item()
+
+
+def test_rmsnorm_quant_latent_int8_matches_reference():
+    from omlx.patches.hy_v4.latent_cache import (
+        quantize_latent_int8,
+        rmsnorm_quant_latent_int8,
+    )
+
+    mx.random.seed(19)
+    w = (mx.random.normal((512,)) * 0.2 + 1.0).astype(mx.bfloat16)
+    eps = 1e-6
+    for shape in ((1, 1, 1, 512), (1, 1, 5, 512), (2, 1, 64, 512)):
+        x = (mx.random.normal(shape) * 1.3).astype(mx.bfloat16)
+        ref_n = mx.fast.rms_norm(x.astype(mx.float32), w.astype(mx.float32), eps).astype(
+            mx.bfloat16
+        )
+        ref_q, ref_s = quantize_latent_int8(ref_n)
+        got_q, got_s, got_n = rmsnorm_quant_latent_int8(x, w, eps, emit_bf16=True)
+        got_q2, got_s2, got_n2 = rmsnorm_quant_latent_int8(x, w, eps, emit_bf16=False)
+        mx.eval(ref_n, ref_q, ref_s, got_q, got_s, got_n, got_q2, got_s2)
+        assert got_n2 is None
+        assert mx.allclose(got_n, ref_n, atol=1e-2, rtol=1e-2).item()
+        max_n = float(mx.max(mx.abs(got_n.astype(mx.float32) - ref_n.astype(mx.float32))))
+        assert max_n <= 2e-2
+        assert mx.allclose(got_s, ref_s, atol=1e-3, rtol=1e-2).item()
+        assert mx.array_equal(got_s, got_s2).item()
+        # Allow +-1 code on exact half-way float rounding boundary.
+        diff = mx.max(mx.abs(got_q.astype(mx.int32) - ref_q.astype(mx.int32))).item()
+        assert diff <= 1
+        assert mx.array_equal(got_q, got_q2).item()
+
+
+def test_sparse_mla_nax_int8_batched_matches_reference():
+    from omlx.patches.glm_moe_dsa.sparse_mla_nax import (
+        nax_sparse_mla_available,
+        sparse_mla_attention_nax,
+        sparse_mla_attention_nax_int8,
+    )
+    from omlx.patches.hy_v4.latent_cache import (
+        dequantize_latent_int8,
+        quantize_latent_int8,
+    )
+
+    if not nax_sparse_mla_available():
+        return
+    mx.random.seed(23)
+    B, H, L, K, width = 2, 32, 16, 2200, 2048
+    scale = 256**-0.5
+    q_lat = (mx.random.normal((B, H, L, 512)) * 0.5).astype(mx.bfloat16)
+    q_pe = (mx.random.normal((B, H, L, 64)) * 0.5).astype(mx.bfloat16)
+    kv_lat = (mx.random.normal((B, 1, K, 512)) * 0.5).astype(mx.bfloat16)
+    k_pe = (mx.random.normal((B, 1, K, 64)) * 0.5).astype(mx.bfloat16)
+    sinks = (mx.random.normal((H,)) * 0.3).astype(mx.bfloat16)
+    q_codes, scales = quantize_latent_int8(kv_lat)
+    kv_deq = dequantize_latent_int8(q_codes, scales, dtype=mx.bfloat16)
+    topk = mx.random.randint(0, K, (B, 1, L, width), dtype=mx.int32)
+    left_pad = mx.array([0, 40], dtype=mx.int32)
+
+    got = sparse_mla_attention_nax_int8(
+        q_lat,
+        q_codes,
+        scales,
+        topk,
+        scale,
+        q_pe=q_pe,
+        k_pe=k_pe,
+        sinks=sinks,
+        left_padding=left_pad,
+    )
+    assert got is not None
+    for bi, lp in enumerate((0, 40)):
+        # Reference masks slots < lp by shifting index out of range (>= K).
+        idx_b = mx.where(topk[bi : bi + 1] < lp, K + 1, topk[bi : bi + 1])
+        ref = sparse_mla_attention_nax(
+            q_lat[bi : bi + 1],
+            kv_deq[bi : bi + 1],
+            idx_b,
+            scale,
+            q_pe=q_pe[bi : bi + 1],
+            k_pe=k_pe[bi : bi + 1],
+            sinks=sinks,
+        )
+        mx.eval(got, ref)
+        max_abs = float(
+            mx.max(mx.abs(got[bi : bi + 1].astype(mx.float32) - ref.astype(mx.float32)))
+        )
+        assert max_abs <= 2e-3, f"batch {bi}: max_abs={max_abs}"
+
+
+def test_verify_sparse_int8_batched_matches_reference():
+    from omlx.patches.hy_v4.latent_cache import (
+        dequantize_latent_int8,
+        quantize_latent_int8,
+    )
+    from omlx.patches.hy_v4.verify_sparse import attend, attend_int8
+
+    mx.random.seed(29)
+    B, total, rows, heads, width = 2, 2200, 5, 32, 2048
+    latent = mx.random.normal((B, 1, total, 512)).astype(mx.bfloat16)
+    k_pe = mx.random.normal((B, 1, total, 64)).astype(mx.bfloat16)
+    q_latent = mx.random.normal((B, heads, rows, 512)).astype(mx.bfloat16)
+    q_pe = mx.random.normal((B, heads, rows, 64)).astype(mx.bfloat16)
+    sinks = (mx.random.normal((heads,)) * 0.1).astype(mx.bfloat16)
+    q_codes, scales = quantize_latent_int8(latent)
+    lat_deq = dequantize_latent_int8(q_codes, scales, dtype=mx.bfloat16)
+    topk = mx.random.randint(0, total + 10, (B, 1, rows, width), dtype=mx.int32)
+    left_pad = mx.array([0, 32], dtype=mx.int32)
+    scale = 256**-0.5
+
+    got = attend_int8(
+        q_latent,
+        q_pe,
+        q_codes,
+        scales,
+        k_pe,
+        topk,
+        None,
+        sinks,
+        scale,
+        left_padding=left_pad,
+    )
+    for bi, lp in enumerate((0, 32)):
+        idx_b = mx.where(topk[bi : bi + 1] < lp, total + 5, topk[bi : bi + 1])
+        ref = attend(
+            q_latent[bi : bi + 1],
+            q_pe[bi : bi + 1],
+            lat_deq[bi : bi + 1],
+            k_pe[bi : bi + 1],
+            idx_b,
+            None,
+            sinks,
+            scale,
+        )
+        mx.eval(got, ref)
+        assert mx.allclose(got[bi : bi + 1], ref, atol=2e-2, rtol=2e-2).item()

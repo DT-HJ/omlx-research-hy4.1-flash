@@ -22,7 +22,10 @@ from ...custom_kernels.nax import is_nax_available
 from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
-from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
+from ..glm_moe_dsa.sparse_mla_nax import (
+    sparse_mla_attention_nax,
+    sparse_mla_attention_nax_int8,
+)
 from . import exact, indexing, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
@@ -606,7 +609,7 @@ class Attention(nn.Module):
             return cache, None
         return cache[0], (cache[1] if len(cache.caches) > 1 else None)
 
-    def _project_inputs(self, x):
+    def _project_inputs(self, x, *, norm_latent: bool = True):
         b, length, _ = x.shape
         gate = mx.sigmoid(exact.linear(self.linear_gate, x)).reshape(
             b, length, self.num_heads, self.v_head_dim
@@ -618,7 +621,9 @@ class Attention(nn.Module):
         latent, k_pe = mx.split(
             exact.linear(self.kv_a_proj_with_mqa, x), [self.rank], axis=-1
         )
-        latent = self.kv_a_layernorm(latent)[:, None]
+        if norm_latent:
+            latent = self.kv_a_layernorm(latent)
+        latent = latent[:, None]
         k_pe = k_pe.reshape(b, 1, length, self.rope_dim)
         return gate, qr, q_nope, q_pe, latent, k_pe
 
@@ -655,10 +660,19 @@ class Attention(nn.Module):
         return_values=False,
     ):
         b, length = x.shape[:2]
+        kv_peek, _ = self._caches(cache)
+        is_exact = exact.block(x)
+        is_quant = isinstance(kv_peek, (MLALatentInt8Cache, BatchMLALatentInt8Cache))
+        use_fused_quant = is_quant and not is_exact and self.rank == 512
         kv_cache, topk, gate, q_nope, q_pe, latent, k_pe, sinks = self._prepare_cache(
-            x, self._project_inputs(x), mask, cache, prev_topk, positions
+            x,
+            self._project_inputs(x, norm_latent=not use_fused_quant),
+            mask,
+            cache,
+            prev_topk,
+            positions,
         )
-        if exact.block(x):
+        if is_exact:
             out = self._exact_rows(
                 q_nope, q_pe, latent, k_pe, topk, mask, kv_cache, sinks
             )
@@ -669,14 +683,57 @@ class Attention(nn.Module):
             if "post_proj_norm" in self:
                 out = self.post_proj_norm(out)
             return out, topk
-        if isinstance(kv_cache, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
-            kv_cache.update_quant(latent, k_pe)
-            if topk is not None and length <= _VERIFY_ROWS and b == 1:
+        if is_quant:
+            need_bf16 = topk is None and kv_cache.size() == 0
+            if use_fused_quant:
+                normed = kv_cache.update_rmsnorm_quant(
+                    latent,
+                    self.kv_a_layernorm.weight,
+                    self.kv_a_layernorm.eps,
+                    k_pe,
+                    emit_bf16=need_bf16,
+                )
+            else:
+                kv_cache.update_quant(latent, k_pe)
+                normed = latent if need_bf16 else None
+            if topk is not None and length <= _VERIFY_ROWS:
                 out = self._attend_quant_selected(
                     q_nope, q_pe, kv_cache, topk, mask, sinks
                 )
+            elif (
+                topk is not None
+                and length > _VERIFY_ROWS
+                and _nax_host()
+                and self.num_heads in (32, 64)
+                and self.rank == 512
+                and self.rope_dim == 64
+                and topk.shape[-1] == 2048
+                and q_nope.dtype in (mx.float16, mx.bfloat16)
+            ):
+                q_latent = self.embed_q(q_nope).astype(q_nope.dtype)
+                nax_out = sparse_mla_attention_nax_int8(
+                    q_latent,
+                    kv_cache.keys,
+                    kv_cache.scales,
+                    topk.astype(mx.int32),
+                    self.scale,
+                    q_pe=q_pe,
+                    k_pe=kv_cache.values,
+                    sinks=self.learnable_sink_param,
+                    left_padding=getattr(kv_cache, "left_padding", None),
+                )
+                if nax_out is not None:
+                    out = self.unembed_out(nax_out)
+                else:
+                    lat_all, pe_all = kv_cache.dequant_all(dtype=q_nope.dtype)
+                    out = self._prefill(
+                        q_nope, q_pe, lat_all, pe_all, topk, mask, sinks
+                    )
             else:
-                lat_all, pe_all = kv_cache.dequant_all(dtype=q_nope.dtype)
+                if normed is not None:
+                    lat_all, pe_all = normed, k_pe
+                else:
+                    lat_all, pe_all = kv_cache.dequant_all(dtype=q_nope.dtype)
                 if length == 1:
                     out = self._decode(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
                 elif length <= _VERIFY_ROWS:
@@ -763,7 +820,6 @@ class Attention(nn.Module):
         mask = as_4d_mask(mask)
         if (
             self.kind == "sparse"
-            and b == 1
             and heads == 32
             and topk.shape[-1] == 2048
             and q_pe.shape[-1] == 64
@@ -785,8 +841,12 @@ class Attention(nn.Module):
                     mask,
                     sinks,
                     self.scale,
+                    left_padding=getattr(kv_cache, "left_padding", None),
                 )
             )
+        if b > 1:
+            lat_all, pe_all = kv_cache.dequant_all(dtype=q_nope.dtype)
+            return self._verify(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
         index = topk[:, 0]
         rows = mx.arange(total - length, total)
         keep = (index < total) & (index <= rows[:, None])
