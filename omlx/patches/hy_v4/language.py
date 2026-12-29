@@ -18,7 +18,7 @@ from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController, ConfidenceCut
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
-from . import exact, verify_dispatch
+from . import dfly_sparse, exact, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import Engram, engram_prefetch_scope
@@ -478,9 +478,14 @@ class LanguageModel(nn.Module):
             if topk.shape[-1] != 2048:
                 return None
             index = mx.take(topk, row, axis=0).reshape(2048)
-            valid = (index >= first) & (index < end)
-            safe = mx.maximum(mx.minimum(index, end - 1), first)
-            histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
+            if dfly_sparse.available():
+                histories.append(
+                    dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)
+                )
+            else:
+                valid = (index >= first) & (index < end)
+                safe = mx.maximum(mx.minimum(index, end - 1), first)
+                histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
 
         start = end - first
         if self._position_delta.value is not None:
@@ -529,9 +534,14 @@ class LanguageModel(nn.Module):
                 histories.append((latent, kv.values[..., first:end, :], None))
                 continue
             index = topk[0, 0, pick]
-            valid = (index >= first) & (index < end)
-            safe = mx.clip(index, first, end - 1)
-            histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
+            if dfly_sparse.available():
+                histories.append(
+                    dfly_sparse.SparseHistory(kv.keys, kv.values, index, first, end)
+                )
+            else:
+                valid = (index >= first) & (index < end)
+                safe = mx.clip(index, first, end - 1)
+                histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
         start = end - first
         if self._position_delta.value is not None:
             # Image context: the anchor's position is its slot plus the delta.

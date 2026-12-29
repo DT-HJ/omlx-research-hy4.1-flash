@@ -27,6 +27,7 @@ import mlx.nn as nn
 from mlx_lm.models.mla import MultiLinear
 
 from .config import ModelConfig, TextConfig
+from .dfly_sparse import SparseHistory, attend_dfly_sparse
 
 
 @dataclass
@@ -132,10 +133,7 @@ class DFlyAttention(nn.Module):
         self.rope = nn.RoPE(rope, traditional=True, base=args.rope_theta("sparse"))
 
     def __call__(self, x, start, history):
-        """``history`` is (latent [1, 1, S, rank], k_pe [1, 1, S, rope], valid).
-
-        ``valid`` is an [S] mask of usable history slots, or None for all.
-        """
+        """``history`` is either ``(latent, k_pe, valid)`` or a :class:`SparseHistory`."""
         b, width, _ = x.shape
         gate = mx.sigmoid(self.linear_gate(x)).reshape(
             b, width, self.num_heads, self.v_head_dim
@@ -147,29 +145,42 @@ class DFlyAttention(nn.Module):
         latent = self.kv_a_layernorm(latent)[:, None]
         k_pe = self.rope(k_pe.reshape(b, 1, width, self.rope_dim), start)
         q_pe = self.rope(q_pe, start)
-        hist_latent, hist_pe, hist_valid = history
-        latent = mx.concatenate([hist_latent.astype(latent.dtype), latent], axis=2)
-        k_pe = mx.concatenate([hist_pe.astype(k_pe.dtype), k_pe], axis=2)
-        past = hist_latent.shape[2]
-        rows = mx.arange(width)[:, None]
-        cols = mx.arange(past + width)[None]
-        allowed = (cols < past) | (cols - past <= rows)
-        if hist_valid is not None:
-            allowed = allowed & mx.concatenate(
-                [hist_valid, mx.ones((width,), dtype=mx.bool_)]
+        q_latent = self.embed_q(q_nope)
+        sinks = self.learnable_sink_param.astype(x.dtype)
+        out = None
+        if isinstance(history, SparseHistory):
+            out = attend_dfly_sparse(
+                q_latent, q_pe, history, latent, k_pe, sinks, self.scale
             )
-        scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
-        scores = mx.where(
-            allowed, scores, mx.array(mx.finfo(scores.dtype).min, scores.dtype)
-        )
-        out = mx.fast.scaled_dot_product_attention(
-            self.embed_q(q_nope),
-            latent,
-            latent,
-            scale=self.scale,
-            mask=scores,
-            sinks=self.learnable_sink_param.astype(x.dtype),
-        )
+            if out is None:
+                hist_latent, hist_pe, index, first, end = history
+                valid = (index >= first) & (index < end)
+                safe = mx.maximum(mx.minimum(index, end - 1), first)
+                history = (hist_latent[:, :, safe], hist_pe[:, :, safe], valid)
+        if out is None:
+            hist_latent, hist_pe, hist_valid = history
+            latent = mx.concatenate([hist_latent.astype(latent.dtype), latent], axis=2)
+            k_pe = mx.concatenate([hist_pe.astype(k_pe.dtype), k_pe], axis=2)
+            past = hist_latent.shape[2]
+            rows = mx.arange(width)[:, None]
+            cols = mx.arange(past + width)[None]
+            allowed = (cols < past) | (cols - past <= rows)
+            if hist_valid is not None:
+                allowed = allowed & mx.concatenate(
+                    [hist_valid, mx.ones((width,), dtype=mx.bool_)]
+                )
+            scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
+            scores = mx.where(
+                allowed, scores, mx.array(mx.finfo(scores.dtype).min, scores.dtype)
+            )
+            out = mx.fast.scaled_dot_product_attention(
+                q_latent,
+                latent,
+                latent,
+                scale=self.scale,
+                mask=scores,
+                sinks=sinks,
+            )
         out = self.unembed_out(out).swapaxes(1, 2) * gate
         out = self.o_proj(out.reshape(b, width, -1))
         if "post_proj_norm" in self:
