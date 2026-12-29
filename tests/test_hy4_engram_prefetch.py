@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Hy4-flash Engram prefetch and native row-read scheduling."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+
+from omlx.patches.deepseek_v41.storage import ADVISE_MAX_ROWS, DiskEngramEmbedding
+from omlx.patches.hy_v4.flash import engram_prefetch_scope
+
+
+class _FakeDiskTable(DiskEngramEmbedding):
+    def __init__(self, layer_id, log):
+        self.layer_id = layer_id
+        self.log = log
+        self._resident = None
+        self._started = None
+        self._prefetched = None
+
+    def start(self, ids):
+        host = np.asarray(ids, dtype=np.int64)
+        self.log.append(("start", self.layer_id, int(host.size)))
+        self._started = (host, True)
+        return True
+
+    def __call__(self, indices):
+        self.log.append(("call", self.layer_id, self._started is not None))
+        return indices
+
+
+class _FakePrefetch:
+    def __init__(self, log):
+        self.log = log
+
+    def submit(self, table, ids):
+        self.log.append(("submit", table.layer_id, int(ids.size)))
+
+    def drain(self):
+        self.log.append(("drain", None, 0))
+
+
+def _fake_layer(layer_id, log):
+    table = _FakeDiskTable(layer_id, log)
+    eng = SimpleNamespace(
+        layer_id=layer_id,
+        hash_rows=lambda ng, lid=layer_id: ng + lid,
+        multi_head_embedding=SimpleNamespace(embedding=table),
+    )
+    return SimpleNamespace(engram_layer=eng)
+
+
+def test_engram_prefetch_scope_uses_start_for_decode_sizes():
+    log = []
+    layers = [_fake_layer(2, log), _fake_layer(12, log)]
+    ngrams = mx.zeros((1, 4, 16), dtype=mx.int32)
+    assert ngrams.size <= ADVISE_MAX_ROWS
+    with engram_prefetch_scope(layers, ngrams, _FakePrefetch(log)):
+        assert log == [("start", 2, 64), ("start", 12, 64)]
+    assert all(t._started is None for t in (lyr.engram_layer.multi_head_embedding.embedding for lyr in layers))
+
+
+def test_engram_prefetch_scope_pipelines_prefill_and_drains_on_error():
+    log = []
+    layers = [_fake_layer(2, log), _fake_layer(12, log)]
+    ngrams = mx.zeros((1, 32, 16), dtype=mx.int32)
+    assert ngrams.size > ADVISE_MAX_ROWS
+    pf = _FakePrefetch(log)
+    try:
+        with engram_prefetch_scope(layers, ngrams, pf):
+            assert log == [("submit", 2, 512)]
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert log[-1] == ("drain", None, 0)
+
+
+def test_engram_prefetch_scope_skips_when_verify_armed():
+    from omlx.patches.hy_v4 import verify_dispatch
+
+    log = []
+    layers = [_fake_layer(2, log)]
+    ngrams = mx.zeros((1, 5, 16), dtype=mx.int32)
+    verify_dispatch.set_armed(True)
+    try:
+        with engram_prefetch_scope(layers, ngrams, _FakePrefetch(log)):
+            assert log == []
+    finally:
+        verify_dispatch.set_armed(False)

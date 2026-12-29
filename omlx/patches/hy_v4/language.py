@@ -21,7 +21,7 @@ from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_ar
 from . import exact, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
-from .flash import Engram
+from .flash import Engram, engram_prefetch_scope
 from .layers import (
     MLP,
     Attention,
@@ -167,6 +167,7 @@ class TextModel(nn.Module):
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.reset_projection_state()
+        self._engram_prefetch = None
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
 
@@ -205,33 +206,36 @@ class TextModel(nn.Module):
         streams = mx.contiguous(
             mx.broadcast_to(h[:, :, None, :], (b, length, self.args.hc_mult, d))
         )
-        if (
-            b == 1
-            and h.dtype == mx.bfloat16
-            and not self.training
-            and verify_dispatch.eligible(length)
-            and hc_kernels.available()
-            and _is_undo_armed()
-            and not _is_decode_consistent_armed()
-            and len(cache) == len(self.layers)
-            and all(c is not None for c in cache)
-        ):
-            stack = self._verify_stack
-            if stack is None or not stack.matches(self.layers):
-                stack = LayerStack(self.layers, h)
-                object.__setattr__(self, "_verify_stack", stack)
-            if any(stack.ready):
-                streams = stack(streams, cache, masks, engram_inputs, positions)
-                return self.norm(self.hc_head(streams))
-        prev_topk = None
-        kinds = self.args.attention_kinds
-        for layer, c, kind in zip(self.layers, cache, kinds):
-            streams, topk = layer(
-                streams, masks.get(kind), c, prev_topk, engram_inputs, positions
-            )
-            if kind == "sparse":
-                prev_topk = topk
-        return self.norm(self.hc_head(streams))
+        ngrams = engram_inputs[0] if engram_inputs is not None else None
+        prefetch = self._engram_prefetch if not self.training else None
+        with engram_prefetch_scope(self.layers, ngrams, prefetch):
+            if (
+                b == 1
+                and h.dtype == mx.bfloat16
+                and not self.training
+                and verify_dispatch.eligible(length)
+                and hc_kernels.available()
+                and _is_undo_armed()
+                and not _is_decode_consistent_armed()
+                and len(cache) == len(self.layers)
+                and all(c is not None for c in cache)
+            ):
+                stack = self._verify_stack
+                if stack is None or not stack.matches(self.layers):
+                    stack = LayerStack(self.layers, h)
+                    object.__setattr__(self, "_verify_stack", stack)
+                if any(stack.ready):
+                    streams = stack(streams, cache, masks, engram_inputs, positions)
+                    return self.norm(self.hc_head(streams))
+            prev_topk = None
+            kinds = self.args.attention_kinds
+            for layer, c, kind in zip(self.layers, cache, kinds):
+                streams, topk = layer(
+                    streams, masks.get(kind), c, prev_topk, engram_inputs, positions
+                )
+                if kind == "sparse":
+                    prev_topk = topk
+            return self.norm(self.hc_head(streams))
 
 
 def _latent_cache(cache):
