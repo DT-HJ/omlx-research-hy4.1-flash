@@ -40,7 +40,7 @@ def _flash_cfg():
             "n_shared_experts": 1,
             "num_experts_per_tok": 2,
             "hc_mult": 2,
-            "sliding_window": 16,
+            "sliding_window": 128,
             "index_topk": 16,
             "compressed_indexer_compress_ratio": 4,
             "compressed_indexer_num_attention_heads": 4,
