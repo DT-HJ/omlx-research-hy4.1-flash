@@ -269,7 +269,7 @@ class CompressedIndexCache(_BaseCache):
 
     def to_batch(self, left_padding=None):
         batch = BatchCompressedIndexCache.merge([self])
-        if left_padding:
+        if left_padding is not None and any(int(x) for x in left_padding):
             batch.prepare(left_padding=left_padding)
         return batch
 

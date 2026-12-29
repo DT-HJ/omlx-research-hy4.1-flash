@@ -190,6 +190,10 @@ def test_batch_mla_latent_int8_forward_extend_and_extract():
     assert isinstance(ext_b, MLALatentInt8Cache) and ext_b.offset == pb + 4
     assert mx.array_equal(ext_b.keys, ref_b[0].caches[0].keys).item()
 
+    # scheduler late-join calls to_batch([0]) on non-empty singletons.
+    b_join = ca[0].caches[0].to_batch([0])
+    assert b_join.size() == pa
+
 
 def test_verify_sparse_int8_matches_dequantized_reference():
     from omlx.patches.hy_v4.latent_cache import (

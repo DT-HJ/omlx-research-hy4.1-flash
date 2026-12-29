@@ -245,6 +245,10 @@ def test_batch_compact_index_cache_extend_and_long_right_pad():
     assert mx.array_equal(t3[0, :, 0], mx.array([29, 30, 31], dtype=mx.bfloat16)).item()
     assert mx.array_equal(t3[1, :, 0], mx.array([203, 204, 205], dtype=mx.bfloat16)).item()
 
+    # 3. scheduler late-join calls to_batch([0]) on non-empty singletons.
+    b_join = long_c.to_batch([0])
+    assert b_join.size() == 40
+
 
 def test_compact_index_cache_memory_savings():
     compact = CompressedIndexCache(ratio=4, tail_limit=512)
