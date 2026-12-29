@@ -103,13 +103,17 @@ class CompressedIndexCache(_BaseCache):
             self.num_groups = new_g
 
         if length > 0:
+            new_offset = self.offset + length
+            rem = new_offset % self.ratio
             if length >= self.tail_limit:
-                self._tail = mx.contiguous(tokens[:, :, -self.tail_limit :, :])
-                self.tail_len = self.tail_limit
+                keep = self.tail_limit - ((self.tail_limit - rem) % self.ratio)
+                self._tail = mx.contiguous(tokens[:, :, -keep:, :]) if keep > 0 else None
+                self.tail_len = keep
             else:
                 new_t = self.tail_len + length
                 if new_t > self.tail_limit + self.tail_slack:
-                    keep = max(0, self.tail_limit - length)
+                    target_t = self.tail_limit - ((self.tail_limit - rem) % self.ratio)
+                    keep = max(0, target_t - length)
                     prefix = (
                         self._tail[:, :, self.tail_len - keep : self.tail_len, :]
                         if keep > 0 and self._tail is not None
@@ -143,7 +147,7 @@ class CompressedIndexCache(_BaseCache):
                             self._tail = mx.concatenate([self._tail, pad], axis=2)
                     self._tail[:, :, self.tail_len : new_t, :] = tokens
                     self.tail_len = new_t
-            self.offset += length
+            self.offset = new_offset
 
         return self.groups_view()
 
@@ -200,13 +204,13 @@ class CompressedIndexCache(_BaseCache):
     @state.setter
     def state(self, v):
         groups, tail = v
-        if groups is not None and groups.size > 0:
+        if groups is not None and groups.ndim == 4 and groups.shape[2] > 0:
             self._groups = groups
             self.num_groups = int(groups.shape[2])
         else:
             self._groups = None
             self.num_groups = 0
-        if tail is not None and tail.size > 0:
+        if tail is not None and tail.ndim == 4 and tail.shape[2] > 0:
             self._tail = tail
             self.tail_len = int(tail.shape[2])
         else:
@@ -242,29 +246,37 @@ class CompressedIndexCache(_BaseCache):
         obj.offset = obj.num_groups * obj.ratio
         return obj
 
+    def filter(self, batch_indices):
+        n = int(batch_indices.size) if isinstance(batch_indices, mx.array) else len(batch_indices)
+        if n == 0:
+            self._groups = None
+            self._tail = None
+            self.num_groups = 0
+            self.tail_len = 0
+            self.offset = 0
+            return
+        if n == 1:
+            return
+        raise NotImplementedError(
+            "CompressedIndexCache.filter only supports singleton pass-through; "
+            "convert to BatchCompressedIndexCache before keeping multiple rows."
+        )
+
+    def extend(self, other):
+        raise NotImplementedError(
+            "CompressedIndexCache.extend requires batched conversion first"
+        )
+
+    def to_batch(self, left_padding=None):
+        batch = BatchCompressedIndexCache.merge([self])
+        if left_padding:
+            batch.prepare(left_padding=left_padding)
+        return batch
+
     def extract(self, idx: int):
-        if idx != 0:
+        if int(idx) != 0:
             raise IndexError(f"Single-sequence cache has no row {idx}")
-        out = CompressedIndexCache(
-            ratio=self.ratio,
-            tail_limit=self.tail_limit,
-            tail_slack=self.tail_slack,
-            group_step=self.group_step,
-        )
-        out._groups = (
-            None
-            if self._groups is None
-            else mx.contiguous(self._groups[:, :, : self.num_groups, :])
-        )
-        out._tail = (
-            None
-            if self._tail is None
-            else mx.contiguous(self._tail[:, :, : self.tail_len, :])
-        )
-        out.num_groups = self.num_groups
-        out.tail_len = self.tail_len
-        out.offset = self.offset
-        return out
+        return self
 
     @classmethod
     def merge(cls, caches):
@@ -292,9 +304,11 @@ class BatchCompressedIndexCache(_BaseCache):
         self.tail_slack = max(int(tail_slack), 0)
         self.group_step = max(int(group_step), 1)
         if isinstance(left_padding, mx.array):
+            self._left_pad_py = [int(x) for x in left_padding.tolist()]
             self.left_padding = left_padding.astype(mx.int32)
         else:
-            self.left_padding = mx.array(left_padding, dtype=mx.int32)
+            self._left_pad_py = [int(x) for x in left_padding]
+            self.left_padding = mx.array(self._left_pad_py, dtype=mx.int32)
         self.offset = -self.left_padding
         self._groups: mx.array | None = None
         self._tail: mx.array | None = None
@@ -302,6 +316,7 @@ class BatchCompressedIndexCache(_BaseCache):
         self.group_cap = 0
         self.tail_len = 0
         self._right_padding: mx.array | None = None
+        self._right_pad_py: list[int] | None = None
 
     @property
     def batch_size(self) -> int:
@@ -342,7 +357,8 @@ class BatchCompressedIndexCache(_BaseCache):
         if closed_groups is not None and closed_groups.shape[1] > 0:
             if closed_groups.ndim == 3:
                 closed_groups = closed_groups[:, None]
-            max_g = int(mx.max(group_positions).item()) + 1
+            min_left = min(self._left_pad_py) if self._left_pad_py else 0
+            max_g = (self._idx + length - min_left) // self.ratio
             if max_g > 0:
                 if self._groups is None or max_g + 1 > self._groups.shape[2]:
                     alloc = _align_up(max_g + 1, self.group_step)
@@ -429,7 +445,8 @@ class BatchCompressedIndexCache(_BaseCache):
         self._idx -= n
         self.tail_len -= n
         self.offset = self.offset - n
-        max_valid = max(0, int(mx.max(self.offset).item()))
+        min_left = min(self._left_pad_py) if self._left_pad_py else 0
+        max_valid = max(0, self._idx - min_left)
         self.group_cap = max_valid // self.ratio
         if self._idx == 0:
             self._groups = None
@@ -459,15 +476,23 @@ class BatchCompressedIndexCache(_BaseCache):
                 raise ValueError(
                     "Left padding can only be added to an empty BatchCompressedIndexCache"
                 )
-            pad = mx.array(left_padding, dtype=mx.int32)
+            pad_py = (
+                [int(x) for x in left_padding.tolist()]
+                if isinstance(left_padding, mx.array)
+                else [int(x) for x in left_padding]
+            )
+            pad = mx.array(pad_py, dtype=mx.int32)
+            self._left_pad_py = [a + b for a, b in zip(self._left_pad_py, pad_py)]
             self.left_padding = self.left_padding + pad
             self.offset = self.offset - pad
         if right_padding is not None and max(right_padding) > 0:
-            self._right_padding = mx.array(right_padding, dtype=mx.int32)
+            self._right_pad_py = [int(x) for x in right_padding]
+            self._right_padding = mx.array(self._right_pad_py, dtype=mx.int32)
 
     def finalize(self):
         if self._right_padding is not None:
             padding = self._right_padding
+            pad_py = self._right_pad_py or [int(x) for x in padding.tolist()]
             if self._tail is not None and self.tail_len > 0:
                 rolled = dynamic_roll(
                     self._tail[:, :, : self.tail_len, :], padding[:, None], axis=2
@@ -486,13 +511,17 @@ class BatchCompressedIndexCache(_BaseCache):
                 else:
                     self._tail = rolled
             self.offset = self.offset - padding
+            self._left_pad_py = [a + b for a, b in zip(self._left_pad_py, pad_py)]
             self.left_padding = self.left_padding + padding
-            max_valid = max(0, int(mx.max(self.offset).item()))
+            min_left = min(self._left_pad_py) if self._left_pad_py else 0
+            max_valid = max(0, self._idx - min_left)
             self.group_cap = max_valid // self.ratio
             self._right_padding = None
+            self._right_pad_py = None
 
     def extend(self, other: BatchCompressedIndexCache):
         if self._tail is None and other._tail is None and self._groups is None and other._groups is None:
+            self._left_pad_py = self._left_pad_py + other._left_pad_py
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
             return
@@ -551,8 +580,14 @@ class BatchCompressedIndexCache(_BaseCache):
                     t_parts.append(cur)
             self._tail = mx.concatenate(t_parts, axis=0)
             self.tail_len = max_t
+            self._left_pad_py = [
+                a + (max_idx - self._idx) for a in self._left_pad_py
+            ] + [a + (max_idx - other._idx) for a in other._left_pad_py]
             self.left_padding = mx.concatenate(new_lefts, axis=0)
         else:
+            self._left_pad_py = [
+                a + (max_idx - self._idx) for a in self._left_pad_py
+            ] + [a + (max_idx - other._idx) for a in other._left_pad_py]
             self.left_padding = mx.concatenate(
                 [self.left_padding + (max_idx - self._idx), other.left_padding + (max_idx - other._idx)],
                 axis=0,
@@ -561,19 +596,27 @@ class BatchCompressedIndexCache(_BaseCache):
         self._idx = max_idx
 
     def filter(self, batch_indices):
-        idx = mx.array(batch_indices) if not isinstance(batch_indices, mx.array) else batch_indices
+        idx_list = (
+            [int(i) for i in batch_indices.tolist()]
+            if isinstance(batch_indices, mx.array)
+            else [int(i) for i in batch_indices]
+        )
+        idx = mx.array(idx_list, dtype=mx.int32)
         if self._groups is not None:
             self._groups = self._groups[idx]
         if self._tail is not None:
             self._tail = self._tail[idx]
+        self._left_pad_py = [self._left_pad_py[i] for i in idx_list]
         self.left_padding = self.left_padding[idx]
         self.offset = self.offset[idx]
-        min_left = int(mx.min(self.left_padding).item())
+        min_left = min(self._left_pad_py) if self._left_pad_py else 0
         if min_left > 0:
+            self._left_pad_py = [a - min_left for a in self._left_pad_py]
             self.left_padding = self.left_padding - min_left
             self._idx -= min_left
             self.tail_len = min(self.tail_len, self._idx)
-        max_valid = max(0, int(mx.max(self.offset).item()))
+            min_left = 0
+        max_valid = max(0, self._idx - min_left)
         self.group_cap = max_valid // self.ratio
 
     def extract(self, idx: int) -> CompressedIndexCache:

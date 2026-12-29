@@ -166,7 +166,7 @@ class MLALatentInt8Cache(_BaseCache):
     @state.setter
     def state(self, v):
         q, s, p = v
-        if q is not None and q.size > 0:
+        if q is not None and q.ndim == 4 and q.shape[2] > 0:
             self._q_latent = q
             self._scales = s
             self._k_pe = p
@@ -176,6 +176,45 @@ class MLALatentInt8Cache(_BaseCache):
             self._scales = None
             self._k_pe = None
             self.offset = 0
+
+    def filter(self, batch_indices):
+        n = (
+            int(batch_indices.size)
+            if isinstance(batch_indices, mx.array)
+            else len(batch_indices)
+        )
+        if n == 0:
+            self._q_latent = None
+            self._scales = None
+            self._k_pe = None
+            self.offset = 0
+            return
+        if n == 1:
+            return
+        raise NotImplementedError(
+            "MLALatentInt8Cache.filter only supports singleton pass-through; "
+            "convert to BatchMLALatentInt8Cache before keeping multiple rows."
+        )
+
+    def extend(self, other):
+        raise NotImplementedError(
+            "MLALatentInt8Cache.extend requires batched conversion first"
+        )
+
+    def extract(self, idx: int):
+        if int(idx) != 0:
+            raise IndexError(f"Single-sequence cache has no row {idx}")
+        return self
+
+    def to_batch(self, left_padding=None):
+        batch = BatchMLALatentInt8Cache.merge([self])
+        if left_padding:
+            batch.prepare(left_padding=left_padding)
+        return batch
+
+    @classmethod
+    def merge(cls, caches):
+        return BatchMLALatentInt8Cache.merge(caches)
 
     @property
     def meta_state(self):
@@ -189,6 +228,290 @@ class MLALatentInt8Cache(_BaseCache):
     def from_state(cls, state, meta_state=None):
         obj = cls()
         obj.state = state
-        if meta_state is not None:
-            obj.offset = int(meta_state[0])
         return obj
+
+
+class BatchMLALatentInt8Cache(_BaseCache):
+    """Batched INT8 MLA latent cache with per-row left padding."""
+
+    def __init__(self, left_padding: list[int] | mx.array, step: int = _STEP):
+        self.step = max(int(step), 1)
+        if isinstance(left_padding, mx.array):
+            self._left_pad_py = [int(x) for x in left_padding.tolist()]
+            self.left_padding = left_padding.astype(mx.int32)
+        else:
+            self._left_pad_py = [int(x) for x in left_padding]
+            self.left_padding = mx.array(self._left_pad_py, dtype=mx.int32)
+        self.offset = -self.left_padding
+        self._q_latent: mx.array | None = None
+        self._scales: mx.array | None = None
+        self._k_pe: mx.array | None = None
+        self._idx = 0
+        self._right_padding: mx.array | None = None
+        self._right_pad_py: list[int] | None = None
+
+    @property
+    def batch_size(self) -> int:
+        return len(self._left_pad_py)
+
+    @property
+    def keys(self) -> mx.array | None:
+        return None if self._q_latent is None else self._q_latent[..., : self._idx, :]
+
+    @property
+    def values(self) -> mx.array | None:
+        return None if self._k_pe is None else self._k_pe[..., : self._idx, :]
+
+    @property
+    def scales(self) -> mx.array | None:
+        return None if self._scales is None else self._scales[..., : self._idx, :]
+
+    def _ensure_capacity(self, new_end: int, b: int, lat_d: int, pe_d: int, pe_dtype):
+        if self._q_latent is None or new_end > self._q_latent.shape[2]:
+            alloc = _align_up(new_end, self.step)
+            if self._q_latent is None:
+                self._q_latent = mx.zeros((b, 1, alloc, lat_d), dtype=mx.int8)
+                self._scales = mx.zeros((b, 1, alloc, 1), dtype=mx.bfloat16)
+                self._k_pe = mx.zeros((b, 1, alloc, pe_d), dtype=pe_dtype)
+            else:
+                add = alloc - self._q_latent.shape[2]
+                self._q_latent = mx.concatenate(
+                    [self._q_latent, mx.zeros((b, 1, add, lat_d), dtype=mx.int8)],
+                    axis=2,
+                )
+                self._scales = mx.concatenate(
+                    [self._scales, mx.zeros((b, 1, add, 1), dtype=mx.bfloat16)],
+                    axis=2,
+                )
+                self._k_pe = mx.concatenate(
+                    [self._k_pe, mx.zeros((b, 1, add, pe_d), dtype=self._k_pe.dtype)],
+                    axis=2,
+                )
+
+    def update_quant(self, latent: mx.array, k_pe: mx.array) -> None:
+        b, _, length, lat_d = latent.shape
+        prev = self._idx
+        end = prev + length
+        codes, scale = quantize_latent_int8(latent)
+        self._ensure_capacity(end, b, lat_d, k_pe.shape[-1], k_pe.dtype)
+        self._q_latent[:, :, prev:end, :] = codes
+        self._scales[:, :, prev:end, :] = scale
+        self._k_pe[:, :, prev:end, :] = k_pe
+        self._idx = end
+        self.offset = self.offset + length
+
+    def dequant_all(self, dtype: mx.Dtype | None = None) -> tuple[mx.array, mx.array]:
+        out_dtype = self._k_pe.dtype if dtype is None else dtype
+        lat = dequantize_latent_int8(
+            self._q_latent[..., : self._idx, :],
+            self._scales[..., : self._idx, :],
+            dtype=out_dtype,
+        )
+        return lat, self._k_pe[..., : self._idx, :]
+
+    def gather_slots(
+        self, indices: mx.array, dtype: mx.Dtype | None = None
+    ) -> tuple[mx.array, mx.array]:
+        out_dtype = self._k_pe.dtype if dtype is None else dtype
+        q = self._q_latent[..., : self._idx, :]
+        s = self._scales[..., : self._idx, :]
+        p = self._k_pe[..., : self._idx, :]
+        flat = indices.reshape(-1)
+        q_sel = mx.take(q, flat, axis=2)
+        s_sel = mx.take(s, flat, axis=2)
+        p_sel = mx.take(p, flat, axis=2)
+        lat_sel = dequantize_latent_int8(q_sel, s_sel, dtype=out_dtype)
+        if indices.ndim > 1:
+            lat_sel = lat_sel.reshape(self.batch_size, 1, *indices.shape, q.shape[-1])
+            p_sel = p_sel.reshape(self.batch_size, 1, *indices.shape, p.shape[-1])
+        return lat_sel, p_sel
+
+    def update_and_fetch(
+        self, latent: mx.array, k_pe: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        self.update_quant(latent, k_pe)
+        return self.dequant_all(dtype=latent.dtype)
+
+    def make_mask(self, *args, **kwargs):
+        return create_attention_mask(*args, offset=self.offset, **kwargs)
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        n = min(max(int(n), 0), self._idx)
+        self._idx -= n
+        self.offset = self.offset - n
+        if self._idx == 0:
+            self._q_latent = None
+            self._scales = None
+            self._k_pe = None
+        return n
+
+    def size(self) -> int:
+        return self._idx
+
+    def empty(self) -> bool:
+        return self._idx == 0
+
+    @property
+    def nbytes(self) -> int:
+        return sum(
+            int(a.nbytes) for a in (self._q_latent, self._scales, self._k_pe) if a is not None
+        )
+
+    def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
+        if left_padding is not None:
+            if self._q_latent is not None:
+                raise ValueError("Left padding requires empty BatchMLALatentInt8Cache")
+            pad_py = (
+                [int(x) for x in left_padding.tolist()]
+                if isinstance(left_padding, mx.array)
+                else [int(x) for x in left_padding]
+            )
+            pad = mx.array(pad_py, dtype=mx.int32)
+            self._left_pad_py = [a + b for a, b in zip(self._left_pad_py, pad_py)]
+            self.left_padding = self.left_padding + pad
+            self.offset = self.offset - pad
+        if right_padding is not None and max(right_padding) > 0:
+            self._right_pad_py = [int(x) for x in right_padding]
+            self._right_padding = mx.array(self._right_pad_py, dtype=mx.int32)
+
+    def finalize(self):
+        if self._right_padding is not None:
+            from mlx_lm.models.cache import dynamic_roll
+
+            padding = self._right_padding
+            pad_py = self._right_pad_py or [int(x) for x in padding.tolist()]
+            if self._q_latent is not None and self._idx > 0:
+                self._q_latent = dynamic_roll(
+                    self._q_latent[..., : self._idx, :], padding[:, None], axis=2
+                )
+                self._scales = dynamic_roll(
+                    self._scales[..., : self._idx, :], padding[:, None], axis=2
+                )
+                self._k_pe = dynamic_roll(
+                    self._k_pe[..., : self._idx, :], padding[:, None], axis=2
+                )
+            self.offset = self.offset - padding
+            self._left_pad_py = [a + b for a, b in zip(self._left_pad_py, pad_py)]
+            self.left_padding = self.left_padding + padding
+            self._right_padding = None
+            self._right_pad_py = None
+
+    def extend(self, other: BatchMLALatentInt8Cache):
+        if self._q_latent is None and other._q_latent is None:
+            self._left_pad_py = self._left_pad_py + other._left_pad_py
+            self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
+            self.offset = mx.concatenate([self.offset, other.offset])
+            return
+        max_idx = max(self._idx, other._idx)
+        src = self._q_latent if self._q_latent is not None else other._q_latent
+        s_src = self._scales if self._scales is not None else other._scales
+        p_src = self._k_pe if self._k_pe is not None else other._k_pe
+        q_parts, s_parts, p_parts, new_lefts = [], [], [], []
+        for c in (self, other):
+            shift = max_idx - c._idx
+            new_lefts.append(c.left_padding + shift)
+            if c._q_latent is None or c._idx == 0:
+                q_parts.append(
+                    mx.zeros((c.batch_size, 1, max_idx, src.shape[-1]), dtype=mx.int8)
+                )
+                s_parts.append(
+                    mx.zeros((c.batch_size, 1, max_idx, 1), dtype=s_src.dtype)
+                )
+                p_parts.append(
+                    mx.zeros((c.batch_size, 1, max_idx, p_src.shape[-1]), dtype=p_src.dtype)
+                )
+            else:
+                cur_q = c._q_latent[..., : c._idx, :]
+                cur_s = c._scales[..., : c._idx, :]
+                cur_p = c._k_pe[..., : c._idx, :]
+                if shift > 0:
+                    cur_q = mx.pad(cur_q, [(0, 0), (0, 0), (shift, 0), (0, 0)])
+                    cur_s = mx.pad(cur_s, [(0, 0), (0, 0), (shift, 0), (0, 0)])
+                    cur_p = mx.pad(cur_p, [(0, 0), (0, 0), (shift, 0), (0, 0)])
+                q_parts.append(cur_q)
+                s_parts.append(cur_s)
+                p_parts.append(cur_p)
+        self._q_latent = mx.concatenate(q_parts, axis=0)
+        self._scales = mx.concatenate(s_parts, axis=0)
+        self._k_pe = mx.concatenate(p_parts, axis=0)
+        self._left_pad_py = [
+            a + (max_idx - self._idx) for a in self._left_pad_py
+        ] + [a + (max_idx - other._idx) for a in other._left_pad_py]
+        self.left_padding = mx.concatenate(new_lefts, axis=0)
+        self.offset = mx.concatenate([self.offset, other.offset], axis=0)
+        self._idx = max_idx
+
+    def filter(self, batch_indices):
+        idx_list = (
+            [int(i) for i in batch_indices.tolist()]
+            if isinstance(batch_indices, mx.array)
+            else [int(i) for i in batch_indices]
+        )
+        idx = mx.array(idx_list, dtype=mx.int32)
+        if self._q_latent is not None:
+            self._q_latent = self._q_latent[idx]
+            self._scales = self._scales[idx]
+            self._k_pe = self._k_pe[idx]
+        self._left_pad_py = [self._left_pad_py[i] for i in idx_list]
+        self.left_padding = self.left_padding[idx]
+        self.offset = self.offset[idx]
+        min_left = min(self._left_pad_py) if self._left_pad_py else 0
+        if min_left > 0:
+            self._left_pad_py = [a - min_left for a in self._left_pad_py]
+            self.left_padding = self.left_padding - min_left
+            self._idx -= min_left
+            if self._q_latent is not None:
+                self._q_latent = self._q_latent[..., min_left:, :]
+                self._scales = self._scales[..., min_left:, :]
+                self._k_pe = self._k_pe[..., min_left:, :]
+
+    def extract(self, idx: int) -> MLALatentInt8Cache:
+        left = self._left_pad_py[int(idx)]
+        out = MLALatentInt8Cache(step=self.step)
+        if self._q_latent is not None and self._idx > left:
+            out._q_latent = mx.contiguous(
+                self._q_latent[idx : idx + 1, :, left : self._idx, :]
+            )
+            out._scales = mx.contiguous(
+                self._scales[idx : idx + 1, :, left : self._idx, :]
+            )
+            out._k_pe = mx.contiguous(
+                self._k_pe[idx : idx + 1, :, left : self._idx, :]
+            )
+            out.offset = self._idx - left
+        return out
+
+    @classmethod
+    def merge(cls, caches: list[MLALatentInt8Cache]) -> BatchMLALatentInt8Cache:
+        max_len = max(c.offset for c in caches)
+        left = [max_len - c.offset for c in caches]
+        batch = cls(left, step=caches[0].step)
+        batch._idx = max_len
+        batch.offset = max_len - batch.left_padding
+        src = next((c._q_latent for c in caches if c._q_latent is not None), None)
+        if max_len > 0 and src is not None:
+            p_src = next(c._k_pe for c in caches if c._k_pe is not None)
+            s_src = next(c._scales for c in caches if c._scales is not None)
+            b = len(caches)
+            q_arr = mx.zeros((b, 1, max_len, src.shape[-1]), dtype=mx.int8)
+            s_arr = mx.zeros((b, 1, max_len, 1), dtype=s_src.dtype)
+            p_arr = mx.zeros((b, 1, max_len, p_src.shape[-1]), dtype=p_src.dtype)
+            for i, c in enumerate(caches):
+                if c._q_latent is not None and c.offset > 0:
+                    start = max_len - c.offset
+                    q_arr[i : i + 1, :, start:max_len, :] = c._q_latent[
+                        ..., : c.offset, :
+                    ]
+                    s_arr[i : i + 1, :, start:max_len, :] = c._scales[
+                        ..., : c.offset, :
+                    ]
+                    p_arr[i : i + 1, :, start:max_len, :] = c._k_pe[
+                        ..., : c.offset, :
+                    ]
+            batch._q_latent = q_arr
+            batch._scales = s_arr
+            batch._k_pe = p_arr
+        return batch

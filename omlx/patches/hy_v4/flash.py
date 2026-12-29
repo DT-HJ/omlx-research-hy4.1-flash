@@ -111,24 +111,19 @@ class CompressedIndexer(nn.Module):
         n_closed = (start + length) // r - start // r
         if n_closed <= 0:
             return None
-        b, _, d = tokens.shape
-        prior = min(r - 1, start)
+        b = tokens.shape[0]
+        prior = start % r
         parts = []
-        if prior < r - 1:
-            parts.append(mx.zeros((b, r - 1 - prior, d), dtype=tokens.dtype))
         if prior:
             parts.append(cache.tail_keys(prior))
         seq = mx.concatenate(parts + [tokens], axis=1).astype(mx.float32)
-        first_end = ((start + r) // r) * r - 1
-        rel_start = first_end - start
-        span = seq[:, rel_start : rel_start + n_closed * r, :].reshape(
-            b, n_closed, r, d
-        )
+        span = seq[:, : n_closed * r, :].reshape(b, n_closed, r, tokens.shape[-1])
         v = span @ self.key_value_projection.weight.astype(mx.float32).T
         g = span @ self.key_gate_projection.weight.astype(mx.float32).T
         ape = self.intra_group_ape.astype(mx.float32)
         pooled = (v * mx.softmax(g + ape, axis=2, precise=True)).sum(axis=2)
         pooled = self.key_norm(pooled).astype(tokens.dtype)
+        first_end = (start // r) * r + (r - 1)
         end_slots = first_end + r * mx.arange(n_closed)[None]
         if positions is None:
             pooled = rope_at(

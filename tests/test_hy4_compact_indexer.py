@@ -172,7 +172,7 @@ def test_compact_index_cache_handler_round_trip():
     mx.eval(cache.keys, cache.values)
 
     handler = CacheTypeRegistry.get_handler_for_object(cache)
-    assert not handler.supports_block_slicing
+    assert handler.supports_block_slicing
     raw_state = handler.serialize_state(cache)
     meta_state = handler.serialize_meta_state(cache)
     restored = handler.deserialize_state(raw_state, meta_state)
@@ -180,6 +180,40 @@ def test_compact_index_cache_handler_round_trip():
     assert restored.meta_state == cache.meta_state
     assert mx.array_equal(restored.values, cache.values).item()
     assert mx.array_equal(restored.keys, cache.keys).item()
+
+    # Block slicing and concatenation across aligned + partial tail block.
+    full = handler.extract_state(cache)
+    b0 = handler.slice_state(full, 0, 16)
+    b1 = handler.slice_state(full, 16, 25)
+    assert b0 is not None and b1 is not None
+    assert handler.get_seq_len(b0) == 16
+    assert handler.get_seq_len(b1) == 9
+    # Prefix-only restore (aligned block) ignores stale full-cache meta_state.
+    p_restored = handler.reconstruct_cache(b0, meta_state)
+    assert (p_restored.offset, p_restored.num_groups, p_restored.tail_len) == (16, 4, 0)
+    assert mx.array_equal(p_restored.values, cache.values[:, :, :4, :]).item()
+    # Full concat restores exact offset and trailing tokens.
+    cat = handler.concatenate_states([b0, b1])
+    c_restored = handler.reconstruct_cache(cat, meta_state)
+    assert (c_restored.offset, c_restored.num_groups) == (25, 6)
+    assert c_restored.tail_len % 4 == 1
+    assert mx.array_equal(c_restored.values, cache.values).item()
+    # Dummy 1D placeholder tensor from safetensors is treated as empty.
+    placeholder = handler.deserialize_state((mx.zeros((1,)), mx.zeros((1,))), meta_state)
+    assert (placeholder.offset, placeholder.num_groups, placeholder.tail_len) == (0, 0, 0)
+
+
+def test_compact_index_cache_singleton_passthrough():
+    cache = CompressedIndexCache(ratio=4, tail_limit=16, tail_slack=4)
+    tokens = mx.random.normal((1, 8, 16)).astype(mx.bfloat16)
+    closed = mx.random.normal((1, 2, 16)).astype(mx.bfloat16)
+    cache.append(tokens, closed)
+    assert hasattr(cache, "filter") and hasattr(cache, "extract")
+    assert cache.extract(0) is cache
+    cache.filter([0])
+    assert cache.offset == 8
+    cache.filter([])
+    assert cache.offset == 0 and cache.values is None and cache.keys is None
 
 
 def test_compact_index_cache_memory_savings():

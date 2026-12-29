@@ -392,8 +392,8 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
     # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
     "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
-    # Hy4 Flash stores CompressedIndexer closed groups contiguously with a rolling tail.
-    "omlx.patches.hy_v4.flash": "hy4-flash-ranges-2",
+    # Hy4 Flash stores CompressedIndexer closed groups contiguously with block slicing.
+    "omlx.patches.hy_v4.flash": "hy4-flash-ranges-3",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
     "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
 }

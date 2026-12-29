@@ -115,6 +115,7 @@ def test_mla_latent_int8_handler_round_trip_and_savings():
     assert qc.nbytes < plain.nbytes * 0.58
 
     handler = CacheTypeRegistry.get_handler_for_object(qc)
+    assert handler.supports_block_slicing
     state = handler.serialize_state(qc)
     meta = handler.serialize_meta_state(qc)
     restored = handler.deserialize_state(state, meta)
@@ -122,6 +123,31 @@ def test_mla_latent_int8_handler_round_trip_and_savings():
     assert restored.offset == qc.offset
     assert mx.array_equal(restored.keys, qc.keys).item()
     assert mx.array_equal(restored.values, qc.values).item()
+
+    # Block slicing & concat ignores stale meta_state offset.
+    full = handler.extract_state(qc)
+    b0 = handler.slice_state(full, 0, 512)
+    b1 = handler.slice_state(full, 512, 1024)
+    assert b0 is not None and b1 is not None
+    p0 = handler.reconstruct_cache(b0, meta)
+    assert p0.offset == 512
+    assert mx.array_equal(p0.keys, qc.keys[:, :, :512, :]).item()
+    cat = handler.concatenate_states([b0, b1])
+    pc = handler.reconstruct_cache(cat, meta)
+    assert pc.offset == 1024
+    assert mx.array_equal(pc.keys, qc.keys).item()
+
+    # Singleton passthrough + batch merge/extract.
+    assert qc.extract(0) is qc
+    qc.filter([0])
+    assert qc.offset == 1024
+    merged = qc.merge([qc])
+    assert merged.size() == 1024
+    ext = merged.extract(0)
+    assert isinstance(ext, MLALatentInt8Cache) and ext.offset == 1024
+    assert mx.array_equal(ext.keys, qc.keys).item()
+    qc.filter([])
+    assert qc.offset == 0 and qc.keys is None
 
 
 def test_verify_sparse_int8_matches_dequantized_reference():
