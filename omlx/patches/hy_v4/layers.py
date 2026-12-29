@@ -31,6 +31,7 @@ from .latent_cache import MLALatentInt8Cache
 from .rope import TrailingRoPE, rotate
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
+from .verify_sparse import attend_int8 as attend_sparse_verify_int8
 
 _ROW_CHUNK = 256
 # Up to this many query rows, attention gathers each row's own keys instead of
@@ -758,11 +759,38 @@ class Attention(nn.Module):
     def _attend_quant_selected(self, q_nope, q_pe, kv_cache, topk, mask, sinks):
         b, heads, length, _ = q_nope.shape
         total = kv_cache.offset
+        q_latent = self.embed_q(q_nope)
+        mask = as_4d_mask(mask)
+        if (
+            self.kind == "sparse"
+            and b == 1
+            and heads == 32
+            and topk.shape[-1] == 2048
+            and q_pe.shape[-1] == 64
+            and q_latent.shape[-1] == 512
+            and kv_cache.keys.dtype == mx.int8
+            and kv_cache.scales.dtype == mx.bfloat16
+            and q_latent.dtype == q_pe.dtype == kv_cache.values.dtype == sinks.dtype
+            and q_latent.dtype in (mx.bfloat16, mx.float16)
+            and (length == 1 or verify_dispatch.eligible(length))
+        ):
+            return self.unembed_out(
+                attend_sparse_verify_int8(
+                    q_latent,
+                    q_pe,
+                    kv_cache.keys,
+                    kv_cache.scales,
+                    kv_cache.values,
+                    topk,
+                    mask,
+                    sinks,
+                    self.scale,
+                )
+            )
         index = topk[:, 0]
         rows = mx.arange(total - length, total)
         keep = (index < total) & (index <= rows[:, None])
         safe = mx.minimum(index, total - 1)
-        mask = as_4d_mask(mask)
         if mask is not None:
             mask = mx.broadcast_to(mask, (b, 1, length, total))
             keep = keep & mx.take_along_axis(mask[:, 0], safe, axis=-1)
@@ -773,7 +801,7 @@ class Attention(nn.Module):
         lat = lat.reshape(b * length, 1, width, -1)
         pe = pe.reshape(b * length, 1, width, -1)
         q_pe = q_pe.swapaxes(1, 2).reshape(b * length, heads, 1, -1)
-        q_latent = self.embed_q(q_nope).swapaxes(1, 2).reshape(b * length, heads, 1, -1)
+        q_latent = q_latent.swapaxes(1, 2).reshape(b * length, heads, 1, -1)
         scores = (q_pe * self.scale) @ pe.swapaxes(-1, -2)
         keep = keep.reshape(b * length, 1, 1, width)
         scores = mx.where(keep, scores, masked_min(scores.dtype))

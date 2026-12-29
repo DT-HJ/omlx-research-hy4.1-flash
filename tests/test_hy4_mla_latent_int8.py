@@ -122,3 +122,32 @@ def test_mla_latent_int8_handler_round_trip_and_savings():
     assert restored.offset == qc.offset
     assert mx.array_equal(restored.keys, qc.keys).item()
     assert mx.array_equal(restored.values, qc.values).item()
+
+
+def test_verify_sparse_int8_matches_dequantized_reference():
+    from omlx.patches.hy_v4.latent_cache import (
+        dequantize_latent_int8,
+        quantize_latent_int8,
+    )
+    from omlx.patches.hy_v4.verify_sparse import attend, attend_int8
+
+    mx.random.seed(7)
+    total, rows, heads, width = 2200, 5, 32, 2048
+    latent = mx.random.normal((1, 1, total, 512)).astype(mx.bfloat16)
+    k_pe = mx.random.normal((1, 1, total, 64)).astype(mx.bfloat16)
+    q_latent = mx.random.normal((1, heads, rows, 512)).astype(mx.bfloat16)
+    q_pe = mx.random.normal((1, heads, rows, 64)).astype(mx.bfloat16)
+    sinks = (mx.random.normal((heads,)) * 0.1).astype(mx.bfloat16)
+    q_codes, scales = quantize_latent_int8(latent)
+    lat_deq = dequantize_latent_int8(q_codes, scales, dtype=mx.bfloat16)
+    base = mx.arange(width, dtype=mx.int32)[None, None, None, :]
+    topk = mx.broadcast_to((base + mx.arange(rows)[:, None] * 17)[0:1], (1, 1, rows, width))
+    # Include out-of-range slots to exercise masking.
+    topk = mx.where(base % 257 == 0, total + 5, topk).astype(mx.int32)
+    scale = 256**-0.5
+
+    ref = attend(q_latent, q_pe, lat_deq, k_pe, topk, None, sinks, scale)
+    got = attend_int8(q_latent, q_pe, q_codes, scales, k_pe, topk, None, sinks, scale)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2).item()
