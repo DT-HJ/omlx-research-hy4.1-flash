@@ -15,10 +15,18 @@ from mlx_lm.models.cache import _BaseCache, dynamic_roll
 _DEFAULT_TAIL_LIMIT = 512
 _TAIL_SLACK = 128
 _GROUP_STEP = 64
+_MAX_GROUP_GROW_STEP = 16384
 
 
 def _align_up(value: int, step: int) -> int:
     return ((value + step - 1) // step) * step
+
+
+def _grow_capacity(current: int, needed: int, step: int) -> int:
+    target = _align_up(needed, step)
+    if current <= 0 or needed - current < step * 2:
+        return target
+    return max(target, _align_up(current + min(current, _MAX_GROUP_GROW_STEP), step))
 
 
 class CompressedIndexCache(_BaseCache):
@@ -87,7 +95,8 @@ class CompressedIndexCache(_BaseCache):
             prev_g = self.num_groups
             new_g = prev_g + g_add
             if self._groups is None or new_g > self._groups.shape[2]:
-                alloc = _align_up(new_g, self.group_step)
+                current_g = 0 if self._groups is None else int(self._groups.shape[2])
+                alloc = _grow_capacity(current_g, new_g, self.group_step)
                 if self._groups is None:
                     self._groups = mx.zeros(
                         (1, 1, alloc, closed_groups.shape[-1]),
@@ -361,7 +370,8 @@ class BatchCompressedIndexCache(_BaseCache):
             max_g = (self._idx + length - min_left) // self.ratio
             if max_g > 0:
                 if self._groups is None or max_g + 1 > self._groups.shape[2]:
-                    alloc = _align_up(max_g + 1, self.group_step)
+                    current_g = 0 if self._groups is None else int(self._groups.shape[2])
+                    alloc = _grow_capacity(current_g, max_g + 1, self.group_step)
                     if self._groups is None:
                         self._groups = mx.zeros(
                             (b, 1, alloc, closed_groups.shape[-1]),

@@ -713,14 +713,15 @@ class Attention(nn.Module):
                 q_latent = self.embed_q(q_nope).astype(q_nope.dtype)
                 nax_out = sparse_mla_attention_nax_int8(
                     q_latent,
-                    kv_cache.keys,
-                    kv_cache.scales,
+                    kv_cache._q_latent,
+                    kv_cache._scales,
                     topk.astype(mx.int32),
                     self.scale,
                     q_pe=q_pe,
-                    k_pe=kv_cache.values,
+                    k_pe=kv_cache._k_pe,
                     sinks=self.learnable_sink_param,
                     left_padding=getattr(kv_cache, "left_padding", None),
+                    valid_k=kv_cache.size(),
                 )
                 if nax_out is not None:
                     out = self.unembed_out(nax_out)

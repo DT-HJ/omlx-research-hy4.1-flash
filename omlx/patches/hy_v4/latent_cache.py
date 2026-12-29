@@ -9,6 +9,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import _BaseCache, create_attention_mask
 
 _STEP = 256
+_MAX_GROW_STEP = 65536
 _EPS = 1e-12
 _D_LATENT = 512
 
@@ -140,6 +141,17 @@ def _align_up(value: int, step: int) -> int:
     return ((value + step - 1) // step) * step
 
 
+def _grow_capacity(current: int, needed: int, step: int) -> int:
+    """Grow cache capacity geometrically during bulk appends to avoid O(K^2)
+    buffer copies and stranded Metal cache-pool buckets, while keeping
+    small decode appends linear.
+    """
+    target = _align_up(needed, step)
+    if current <= 0 or needed - current < step * 2:
+        return target
+    return max(target, _align_up(current + min(current, _MAX_GROW_STEP), step))
+
+
 def quantize_latent_int8(latent: mx.array) -> tuple[mx.array, mx.array]:
     """Per-token symmetric INT8 quantization with BF16 scale."""
     xf = latent.astype(mx.float32)
@@ -179,7 +191,8 @@ class MLALatentInt8Cache(_BaseCache):
 
     def _ensure_capacity(self, new_end: int, latent_dim: int, pe_dim: int, pe_dtype):
         if self._q_latent is None or new_end > self._q_latent.shape[2]:
-            alloc = _align_up(new_end, self.step)
+            current = 0 if self._q_latent is None else int(self._q_latent.shape[2])
+            alloc = _grow_capacity(current, new_end, self.step)
             if self._q_latent is None:
                 self._q_latent = mx.zeros((1, 1, alloc, latent_dim), dtype=mx.int8)
                 self._scales = mx.zeros((1, 1, alloc, 1), dtype=mx.bfloat16)
@@ -421,7 +434,8 @@ class BatchMLALatentInt8Cache(_BaseCache):
 
     def _ensure_capacity(self, new_end: int, b: int, lat_d: int, pe_d: int, pe_dtype):
         if self._q_latent is None or new_end > self._q_latent.shape[2]:
-            alloc = _align_up(new_end, self.step)
+            current = 0 if self._q_latent is None else int(self._q_latent.shape[2])
+            alloc = _grow_capacity(current, new_end, self.step)
             if self._q_latent is None:
                 self._q_latent = mx.zeros((b, 1, alloc, lat_d), dtype=mx.int8)
                 self._scales = mx.zeros((b, 1, alloc, 1), dtype=mx.bfloat16)

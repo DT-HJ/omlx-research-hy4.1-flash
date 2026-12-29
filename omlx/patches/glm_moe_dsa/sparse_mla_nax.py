@@ -333,14 +333,15 @@ _BATCH_PLAIN_NOROPE = """\
 _BATCH_INT8 = """\
     const int bi = int(threadgroup_position_in_grid.z);
     const int H_TOT = params[4];
+    const int KV_STRIDE = params[5];
     const int min_kp = max(0, int(left_pad[bi]));
     const device T* q_b = q + ulong(bi) * ulong(H_TOT) * ulong(L) * D;
-    const device int8_t* kv_b = kv + ulong(bi) * ulong(Kn) * D;
-    const device bfloat16_t* sc_b = kv_scales + ulong(bi) * ulong(Kn);
+    const device int8_t* kv_b = kv + ulong(bi) * ulong(KV_STRIDE) * D;
+    const device bfloat16_t* sc_b = kv_scales + ulong(bi) * ulong(KV_STRIDE);
     const device int32_t* idx_b = idx + ulong(bi) * ulong(L) * TOPK;
     device T* out_b = out + ulong(bi) * ulong(H_TOT) * ulong(L) * D;
     const device T* q_pe_b = q_pe + ulong(bi) * ulong(H_TOT) * ulong(L) * 64;
-    const device T* k_pe_b = k_pe + ulong(bi) * ulong(Kn) * 64;
+    const device T* k_pe_b = k_pe + ulong(bi) * ulong(KV_STRIDE) * 64;
 """
 _QK_PLAIN = """\
             const device T* kr[2][2];
@@ -607,6 +608,7 @@ def sparse_mla_attention_nax_int8(
     k_pe: mx.array,
     sinks: mx.array,
     left_padding: mx.array | None = None,
+    valid_k: int | None = None,
 ) -> Optional[mx.array]:
     """Causal sparse MLA reading INT8 latent KV + BF16 scales in place (B >= 1)."""
     if not nax_sparse_mla_available():
@@ -634,15 +636,17 @@ def sparse_mla_attention_nax_int8(
     ):
         return None
     B, H, L, _ = q_latent.shape
-    K = q_codes.shape[2]
+    kv_stride = q_codes.shape[2]
+    K = kv_stride if valid_k is None else int(valid_k)
     topk = topk_indices.shape[-1]
     if (
         L < 1
         or K < L
+        or kv_stride < K
         or topk_indices.shape[2] != L
         or topk < 1
         or q_pe.shape != (B, H, L, _D_PE)
-        or k_pe.shape != (B, 1, K, _D_PE)
+        or k_pe.shape != (B, 1, kv_stride, _D_PE)
         or sinks.shape != (H,)
     ):
         return None
@@ -654,16 +658,21 @@ def sparse_mla_attention_nax_int8(
         if left_padding is None
         else left_padding.astype(mx.int32).reshape(B)
     )
-    params = mx.array([L, K, topk, K - L, H], dtype=mx.int32)
+    kv_in = q_codes if valid_k is not None or B == 1 else mx.contiguous(q_codes)
+    sc_in = kv_scales if valid_k is not None or B == 1 else mx.contiguous(kv_scales)
+    pe_src = k_pe if k_pe.dtype == q_latent.dtype else k_pe.astype(q_latent.dtype)
+    pe_in = pe_src if valid_k is not None or B == 1 else mx.contiguous(pe_src)
+    q_pe_src = q_pe if q_pe.dtype == q_latent.dtype else q_pe.astype(q_latent.dtype)
+    params = mx.array([L, K, topk, K - L, H, kv_stride], dtype=mx.int32)
     inputs = [
         mx.contiguous(q_latent),
-        mx.contiguous(q_codes),
-        mx.contiguous(kv_scales),
+        kv_in,
+        sc_in,
         mx.contiguous(idx),
         params,
         mx.array([scale], mx.float32),
-        mx.contiguous(q_pe.astype(q_latent.dtype)),
-        mx.contiguous(k_pe.astype(q_latent.dtype)),
+        mx.contiguous(q_pe_src),
+        pe_in,
         mx.contiguous(sinks.astype(mx.float32)),
         lp,
     ]

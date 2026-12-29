@@ -310,6 +310,32 @@ def test_sparse_mla_nax_int8_batched_matches_reference():
         )
         assert max_abs <= 2e-3, f"batch {bi}: max_abs={max_abs}"
 
+    # Verify zero-copy backing buffer stride (valid_k < kv_stride) for B=2.
+    pad_codes = mx.concatenate(
+        [q_codes, mx.zeros((B, 1, 512, 512), dtype=mx.int8)], axis=2
+    )
+    pad_scales = mx.concatenate(
+        [scales, mx.zeros((B, 1, 512, 1), dtype=mx.bfloat16)], axis=2
+    )
+    pad_pe = mx.concatenate(
+        [k_pe, mx.zeros((B, 1, 512, 64), dtype=mx.bfloat16)], axis=2
+    )
+    got_padded = sparse_mla_attention_nax_int8(
+        q_lat,
+        pad_codes,
+        pad_scales,
+        topk,
+        scale,
+        q_pe=q_pe,
+        k_pe=pad_pe,
+        sinks=sinks,
+        left_padding=left_pad,
+        valid_k=K,
+    )
+    assert got_padded is not None
+    mx.eval(got_padded)
+    assert mx.array_equal(got_padded, got).item()
+
 
 def test_verify_sparse_int8_batched_matches_reference():
     from omlx.patches.hy_v4.latent_cache import (
@@ -357,3 +383,35 @@ def test_verify_sparse_int8_batched_matches_reference():
         )
         mx.eval(got, ref)
         assert mx.allclose(got[bi : bi + 1], ref, atol=2e-2, rtol=2e-2).item()
+
+
+def test_mla_and_index_cache_geometric_growth_and_small_decode():
+    from omlx.patches.hy_v4.index_cache import CompressedIndexCache
+
+    c = MLALatentInt8Cache()
+    lat = mx.zeros((1, 1, 2048, 512), dtype=mx.bfloat16)
+    pe = mx.zeros((1, 1, 2048, 64), dtype=mx.bfloat16)
+    c.update_quant(lat, pe)
+    assert c._q_latent.shape[2] == 2048
+    c.update_quant(lat, pe)
+    assert c._q_latent.shape[2] == 4096
+    # Bulk append doubles capacity to avoid O(K^2) allocator-pool growth.
+    c.update_quant(lat, pe)
+    assert c._q_latent.shape[2] == 8192
+    # Single-token decode after reaching capacity grows linearly by step=256.
+    c.offset = 8192
+    c.update_quant(lat[:, :, :1, :], pe[:, :, :1, :])
+    assert c._q_latent.shape[2] == 8448
+
+    ic = CompressedIndexCache(ratio=4, tail_limit=512)
+    tok = mx.zeros((1, 2048, 128), dtype=mx.bfloat16)
+    grp = mx.zeros((1, 512, 128), dtype=mx.bfloat16)
+    ic.append(tok, grp)
+    assert ic._groups.shape[2] == 512
+    ic.append(tok, grp)
+    assert ic._groups.shape[2] == 1024
+    ic.append(tok, grp)
+    assert ic._groups.shape[2] == 2048
+    ic.num_groups = 2048
+    ic.append(tok[:, :4, :], grp[:, :1, :])
+    assert ic._groups.shape[2] == 2112
