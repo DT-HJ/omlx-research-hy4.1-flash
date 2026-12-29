@@ -388,7 +388,16 @@ class BatchCompressedIndexCache(_BaseCache):
                 self.group_cap = max(self.group_cap, max_g)
 
         if length > 0:
-            if length >= self.tail_limit:
+            if self._right_pad_py is not None:
+                # Preserve full prefill tail until finalize() rolls right-padded rows.
+                if self._tail is None:
+                    self._tail = mx.contiguous(tokens)
+                else:
+                    self._tail = mx.concatenate(
+                        [self._tail[:, :, : self.tail_len, :], tokens], axis=2
+                    )
+                self.tail_len = int(self._tail.shape[2])
+            elif length >= self.tail_limit:
                 self._tail = mx.contiguous(tokens[:, :, -self.tail_limit :, :])
                 self.tail_len = self.tail_limit
             else:
@@ -497,7 +506,12 @@ class BatchCompressedIndexCache(_BaseCache):
                 rolled = dynamic_roll(
                     self._tail[:, :, : self.tail_len, :], padding[:, None], axis=2
                 )
-                if self.tail_len < self._tail.shape[2]:
+                if self.tail_len > self.tail_limit:
+                    self._tail = mx.contiguous(
+                        rolled[:, :, self.tail_len - self.tail_limit : self.tail_len, :]
+                    )
+                    self.tail_len = self.tail_limit
+                elif self.tail_len < self._tail.shape[2]:
                     pad = mx.zeros(
                         (
                             self.batch_size,
@@ -553,11 +567,7 @@ class BatchCompressedIndexCache(_BaseCache):
             self.group_cap = 0
 
         t_src = self._tail if self._tail is not None else other._tail
-        max_t = max(
-            self.tail_len + (max_idx - self._idx),
-            other.tail_len + (max_idx - other._idx),
-        )
-        max_t = min(max_t, self.tail_limit)
+        max_t = min(max(self.tail_len, other.tail_len), self.tail_limit)
         if max_t > 0 and t_src is not None:
             t_parts = []
             new_lefts = []
@@ -570,13 +580,11 @@ class BatchCompressedIndexCache(_BaseCache):
                     )
                 else:
                     cur = c._tail[:, :, : c.tail_len, :]
-                    right_pad = min(shift, max_t)
-                    left_keep = max_t - right_pad
-                    if cur.shape[2] > left_keep:
-                        cur = cur[:, :, cur.shape[2] - left_keep :, :]
-                    pad_l = max_t - right_pad - cur.shape[2]
-                    if pad_l or right_pad:
-                        cur = mx.pad(cur, [(0, 0), (0, 0), (pad_l, right_pad), (0, 0)])
+                    if cur.shape[2] > max_t:
+                        cur = cur[:, :, cur.shape[2] - max_t :, :]
+                    pad_l = max_t - cur.shape[2]
+                    if pad_l > 0:
+                        cur = mx.pad(cur, [(0, 0), (0, 0), (pad_l, 0), (0, 0)])
                     t_parts.append(cur)
             self._tail = mx.concatenate(t_parts, axis=0)
             self.tail_len = max_t

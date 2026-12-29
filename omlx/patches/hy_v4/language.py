@@ -23,7 +23,7 @@ from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer, Engram, engram_prefetch_scope
 from .index_cache import CompressedIndexCache
-from .latent_cache import MLALatentInt8Cache
+from .latent_cache import BatchMLALatentInt8Cache, MLALatentInt8Cache
 from .layers import (
     MLP,
     Attention,
@@ -490,7 +490,7 @@ class LanguageModel(nn.Module):
             if topk.shape[-1] != 2048:
                 return None
             index = mx.take(topk, row, axis=0).reshape(2048)
-            if isinstance(kv, MLALatentInt8Cache):
+            if isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
                 if dfly_sparse.available() and kv.scales is not None:
                     histories.append(
                         dfly_sparse.SparseInt8History(
@@ -554,7 +554,7 @@ class LanguageModel(nn.Module):
                 topk, pick = topk[row], 0
             if topk is None:
                 # Shorter than the indexer's top-k: every committed slot.
-                if isinstance(kv, MLALatentInt8Cache):
+                if isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
                     latent, pe = kv.dequant_all()
                     histories.append(
                         (latent[..., first:end, :], pe[..., first:end, :], None)
@@ -564,7 +564,7 @@ class LanguageModel(nn.Module):
                     histories.append((latent, kv.values[..., first:end, :], None))
                 continue
             index = topk[0, 0, pick]
-            if isinstance(kv, MLALatentInt8Cache):
+            if isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
                 if dfly_sparse.available() and kv.scales is not None:
                     histories.append(
                         dfly_sparse.SparseInt8History(

@@ -216,6 +216,36 @@ def test_compact_index_cache_singleton_passthrough():
     assert cache.offset == 0 and cache.values is None and cache.keys is None
 
 
+def test_batch_compact_index_cache_extend_and_long_right_pad():
+    # 1. extend() keeps shorter sequence tail right-aligned at tail_len - 1.
+    long_c = CompressedIndexCache(ratio=4, tail_limit=16, tail_slack=4)
+    short_c = CompressedIndexCache(ratio=4, tail_limit=16, tail_slack=4)
+    tok_long = mx.arange(40, dtype=mx.float32).reshape(1, 40, 1).astype(mx.bfloat16)
+    tok_short = (mx.arange(10, dtype=mx.float32) + 100.0).reshape(1, 10, 1).astype(mx.bfloat16)
+    long_c.append(tok_long, mx.zeros((1, 10, 1), dtype=mx.bfloat16))
+    short_c.append(tok_short, mx.zeros((1, 2, 1), dtype=mx.bfloat16))
+    b_long = BatchCompressedIndexCache.merge([long_c])
+    b_short = BatchCompressedIndexCache.merge([short_c])
+    b_long.extend(b_short)
+    tail3 = b_long.tail_keys(3)
+    assert mx.array_equal(tail3[0, :, 0], mx.array([37, 38, 39], dtype=mx.bfloat16)).item()
+    assert mx.array_equal(tail3[1, :, 0], mx.array([107, 108, 109], dtype=mx.bfloat16)).item()
+
+    # 2. Right-padded prefill with right_padding > tail_limit preserves short row tail.
+    batch = BatchCompressedIndexCache([0, 0], ratio=4, tail_limit=16, tail_slack=4)
+    batch.prepare(right_padding=[0, 26])
+    r0 = mx.arange(32, dtype=mx.float32).reshape(1, 32, 1).astype(mx.bfloat16)
+    r1_real = (mx.arange(6, dtype=mx.float32) + 200.0).reshape(1, 6, 1).astype(mx.bfloat16)
+    r1 = mx.concatenate([r1_real, mx.zeros((1, 26, 1), dtype=mx.bfloat16)], axis=1)
+    toks = mx.concatenate([r0, r1], axis=0)
+    batch.append(toks, None, None)
+    batch.finalize()
+    assert batch.tail_len == 16
+    t3 = batch.tail_keys(3)
+    assert mx.array_equal(t3[0, :, 0], mx.array([29, 30, 31], dtype=mx.bfloat16)).item()
+    assert mx.array_equal(t3[1, :, 0], mx.array([203, 204, 205], dtype=mx.bfloat16)).item()
+
+
 def test_compact_index_cache_memory_savings():
     compact = CompressedIndexCache(ratio=4, tail_limit=512)
     plain = KVCache()

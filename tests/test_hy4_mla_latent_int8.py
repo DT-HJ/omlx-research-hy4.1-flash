@@ -150,6 +150,47 @@ def test_mla_latent_int8_handler_round_trip_and_savings():
     assert qc.offset == 0 and qc.keys is None
 
 
+def test_batch_mla_latent_int8_forward_extend_and_extract():
+    apply_patch()
+    mx.random.seed(11)
+    cfg = _flash_cfg()
+    cfg["text_config"]["index_topk"] = 64
+    lm = Model(ModelConfig.from_dict(cfg)).language_model
+    lm.eval()
+    lm.configure_mla_latent_cache("int8")
+
+    seq_a = mx.array([[(i * 5 + 1) % 128 for i in range(28)]], dtype=mx.int32)
+    seq_b = mx.array([[(i * 7 + 3) % 128 for i in range(20)]], dtype=mx.int32)
+    pa, pb = 22, 14
+
+    ca = lm.make_cache()
+    cb = lm.make_cache()
+    mx.eval(lm(seq_a[:, :pa], cache=ca).logits)
+    mx.eval(lm(seq_b[:, :pb], cache=cb).logits)
+
+    merged = [a.merge([a, b]) for a, b in zip(ca, cb)]
+    ref_a = lm.make_cache()
+    ref_b = lm.make_cache()
+    mx.eval(lm(seq_a[:, :pa], cache=ref_a).logits)
+    mx.eval(lm(seq_b[:, :pb], cache=ref_b).logits)
+
+    for step in range(4):
+        nxt = mx.array(
+            [[int(seq_a[0, pa + step].item())], [int(seq_b[0, pb + step].item())]],
+            dtype=mx.int32,
+        )
+        got = lm(nxt, cache=merged).logits
+        ra = lm(seq_a[:, pa + step : pa + step + 1], cache=ref_a).logits
+        rb = lm(seq_b[:, pb + step : pb + step + 1], cache=ref_b).logits
+        mx.eval(got, ra, rb)
+        assert mx.allclose(got[0], ra[0], atol=2e-2, rtol=2e-2).item()
+        assert mx.allclose(got[1], rb[0], atol=2e-2, rtol=2e-2).item()
+
+    ext_b = merged[0].caches[0].extract(1)
+    assert isinstance(ext_b, MLALatentInt8Cache) and ext_b.offset == pb + 4
+    assert mx.array_equal(ext_b.keys, ref_b[0].caches[0].keys).item()
+
+
 def test_verify_sparse_int8_matches_dequantized_reference():
     from omlx.patches.hy_v4.latent_cache import (
         dequantize_latent_int8,

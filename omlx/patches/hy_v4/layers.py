@@ -27,7 +27,7 @@ from . import exact, indexing, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
-from .latent_cache import MLALatentInt8Cache
+from .latent_cache import BatchMLALatentInt8Cache, MLALatentInt8Cache
 from .rope import TrailingRoPE, rotate
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
@@ -669,9 +669,9 @@ class Attention(nn.Module):
             if "post_proj_norm" in self:
                 out = self.post_proj_norm(out)
             return out, topk
-        if isinstance(kv_cache, MLALatentInt8Cache):
+        if isinstance(kv_cache, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
             kv_cache.update_quant(latent, k_pe)
-            if topk is not None and length <= _VERIFY_ROWS:
+            if topk is not None and length <= _VERIFY_ROWS and b == 1:
                 out = self._attend_quant_selected(
                     q_nope, q_pe, kv_cache, topk, mask, sinks
                 )
@@ -758,7 +758,7 @@ class Attention(nn.Module):
 
     def _attend_quant_selected(self, q_nope, q_pe, kv_cache, topk, mask, sinks):
         b, heads, length, _ = q_nope.shape
-        total = kv_cache.offset
+        total = int(kv_cache._idx) if hasattr(kv_cache, "_idx") else int(kv_cache.offset)
         q_latent = self.embed_q(q_nope)
         mask = as_4d_mask(mask)
         if (

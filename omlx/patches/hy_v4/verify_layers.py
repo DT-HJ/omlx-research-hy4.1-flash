@@ -9,7 +9,7 @@ from mlx_lm.models.cache import RotatingKVCache
 
 from ...cache._rotating_subclass import PrefillReadyRotatingKVCache
 from ..mlx_lm_mtp.cache_rollback import stage_functional_rotating_update
-from .latent_cache import MLALatentInt8Cache
+from .latent_cache import BatchMLALatentInt8Cache, MLALatentInt8Cache
 from .layers import hc_expand
 
 logger = logging.getLogger(__name__)
@@ -295,7 +295,7 @@ class LayerStack:
         kv, topk, gate, q, qp, k, kp, sinks = attn._prepare_cache(
             x, projected, mask, window, prev_topk, positions
         )
-        quant_kv = isinstance(kv, MLALatentInt8Cache)
+        quant_kv = isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache))
         if quant_kv:
             kv.update_quant(k, kp)
             keys = values = None
@@ -321,7 +321,7 @@ class LayerStack:
         if sliding:
             streams, prepared = graph(*args, q, qp, keys, values, mask, sinks)
         elif quant_kv:
-            if topk is not None:
+            if topk is not None and q.shape[0] == 1:
                 attended = attn._attend_quant_selected(q, qp, kv, topk, mask, sinks)
             else:
                 qkeys, qvalues = kv.dequant_all(dtype=q.dtype)

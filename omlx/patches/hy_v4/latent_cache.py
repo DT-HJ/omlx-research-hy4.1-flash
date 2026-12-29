@@ -332,8 +332,12 @@ class BatchMLALatentInt8Cache(_BaseCache):
         self.update_quant(latent, k_pe)
         return self.dequant_all(dtype=latent.dtype)
 
-    def make_mask(self, *args, **kwargs):
-        return create_attention_mask(*args, offset=self.offset, **kwargs)
+    def make_mask(self, N: int, return_array: bool = False, **kwargs):
+        from mlx_lm.models.base import create_causal_mask
+
+        return create_causal_mask(
+            N, offset=self._idx, left_padding=self.left_padding, **kwargs
+        )
 
     def is_trimmable(self) -> bool:
         return True
