@@ -139,13 +139,16 @@ def open_embedding(layer):
 
 
 def _install_load_hooks(vlm_utils):
-    """Drop the tables from mlx-vlm's normal load so they are never read."""
+    """Drop Engram tables from mlx-vlm's load and keep 128x128 FP8 raw."""
     global _hooks_installed
     with _hook_lock:
         if _hooks_installed:
             return
+        from . import block_fp8
+
         read = vlm_utils._load_safetensors
         load_weights = vlm_utils.load_model_weights
+        transform_quantized = vlm_utils.transform_quantized_weights
 
         def read_shard(path):
             state = _current_load.get()
@@ -153,6 +156,54 @@ def _install_load_hooks(vlm_utils):
             if not skipped:
                 return read(path)
             return {k: v for k, v in read(path).items() if k not in skipped}
+
+        def transform_hy4_weights(weights, quantization_config):
+            state = _current_load.get()
+            if (
+                state is None
+                or not block_fp8.enabled()
+                or not isinstance(quantization_config, dict)
+                or quantization_config.get("quant_method") != "compressed-tensors"
+                or quantization_config.get("format")
+                not in {"mixed-precision", "float-quantized"}
+            ):
+                return transform_quantized(weights, quantization_config)
+            import mlx.core as mx
+
+            keep_dfly_head = block_fp8.use_dfly_lm_head()
+            raw_fp8: dict[str, tuple[mx.array, mx.array]] = {}
+            packed = {
+                k[: -len(".weight_packed")]
+                for k in weights
+                if k.endswith(".weight_packed")
+            }
+            for key in [k for k in weights if k.endswith(".weight_scale")]:
+                prefix = key[: -len(".weight_scale")]
+                if prefix in packed:
+                    continue
+                if not keep_dfly_head and prefix == "model.dfly_layers.lm_head":
+                    weights.pop(key, None)
+                    weights.pop(f"{prefix}.weight", None)
+                    continue
+                w_key = f"{prefix}.weight"
+                w_arr = weights.get(w_key)
+                s_arr = weights.get(key)
+                if (
+                    w_arr is not None
+                    and s_arr is not None
+                    and w_arr.dtype == mx.uint8
+                    and w_arr.ndim == 2
+                    and s_arr.ndim == 2
+                    and w_arr.shape[0] % 128 == 0
+                    and w_arr.shape[1] % 128 == 0
+                    and s_arr.shape == (w_arr.shape[0] // 128, w_arr.shape[1] // 128)
+                ):
+                    raw_fp8[prefix] = (weights.pop(w_key), weights.pop(key))
+            new_weights, quant = transform_quantized(weights, quantization_config)
+            for prefix, (w_arr, s_arr) in raw_fp8.items():
+                new_weights[f"{prefix}.weight"] = w_arr
+                new_weights[f"{prefix}.weight_scale"] = s_arr
+            return new_weights, quant
 
         def load_model_weights(model, config, weights, model_path, **kwargs):
             state = _current_load.get()
@@ -171,6 +222,7 @@ def _install_load_hooks(vlm_utils):
             return load_weights(model, config, weights, model_path, **kwargs)
 
         vlm_utils._load_safetensors = read_shard
+        vlm_utils.transform_quantized_weights = transform_hy4_weights
         vlm_utils.load_model_weights = load_model_weights
         _hooks_installed = True
 

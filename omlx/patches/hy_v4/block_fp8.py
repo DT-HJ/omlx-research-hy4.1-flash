@@ -300,6 +300,11 @@ class BlockFP8Linear(nn.Module):
                 output_dtypes=[x.dtype],
             )[0]
             return y.reshape(*lead, n)
+        from . import w8a8
+
+        y_w8a8 = w8a8.linear_fp8_w8a8(x, self.weight, self.weight_scale)
+        if y_w8a8 is not None:
+            return y_w8a8
         w_bf16 = dequant_fast_bf16(self.weight, self.weight_scale)
         if x.dtype != mx.bfloat16:
             w_bf16 = w_bf16.astype(x.dtype)

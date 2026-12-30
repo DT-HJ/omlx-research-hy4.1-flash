@@ -26,13 +26,13 @@ from ..glm_moe_dsa.sparse_mla_nax import (
     sparse_mla_attention_nax,
     sparse_mla_attention_nax_int8,
 )
-from . import exact, indexing, moe_sym4, verify_dispatch
+from . import block_fp8, exact, indexing, moe_sym4, verify_dispatch, w8a8
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
 from .latent_cache import BatchMLALatentInt8Cache, MLALatentInt8Cache
 from .rope import TrailingRoPE, rotate
-from .swa_nax import swa_attention_nax
+from .swa_nax import swa_attention_nax, swa_attention_nax_split
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
 from .verify_sparse import attend_int8 as attend_sparse_verify_int8
@@ -786,6 +786,14 @@ class Attention(nn.Module):
 
     def _project_output(self, values, gate):
         b, length = gate.shape[:2]
+        if isinstance(self.o_proj, block_fp8.BlockFP8Linear):
+            fused = w8a8.linear_fp8_gated_w8a8(
+                values, gate, self.o_proj.weight, self.o_proj.weight_scale
+            )
+            if fused is not None:
+                if "post_proj_norm" in self:
+                    fused = self.post_proj_norm(fused)
+                return fused
         out = values.swapaxes(1, 2) * gate
         out = self.o_proj(out.reshape(b, length, -1))
         if "post_proj_norm" in self:
@@ -1062,6 +1070,55 @@ class Attention(nn.Module):
             mask = mx.arange(total - length, total)[:, None] >= mx.arange(total)
         if topk is not None:
             mask = mask & sparse_mask(topk, total)
+        if (
+            self.kind == "sliding"
+            and topk is None
+            and not batched
+            and self.window is not None
+            and q_nope.shape[0] == 1
+            and q_nope.shape[-1] == 192
+            and q_pe.shape[-1] == 64
+            and self.v_head_dim == 256
+            and q_nope.dtype in (mx.float16, mx.bfloat16)
+            and type(self.embed_q) is MultiLinear
+            and type(self.unembed_out) is MultiLinear
+            and _nax_host()
+        ):
+            # 2D kv_b projections skip 3D MultiLinear overhead; split SWA NAX
+            # skips concatenating Q and broadcasting k_pe 64x (~48 ms/chunk).
+            kn = latent.shape[2]
+            lat2d = latent[0, 0]
+            if lat2d.dtype != q_nope.dtype:
+                lat2d = lat2d.astype(q_nope.dtype)
+            we = self.embed_q.weight.transpose(1, 0, 2).reshape(self.rank, -1)
+            wu = self.unembed_out.weight.transpose(2, 0, 1).reshape(self.rank, -1)
+            if we.dtype != q_nope.dtype:
+                we = we.astype(q_nope.dtype)
+            if wu.dtype != q_nope.dtype:
+                wu = wu.astype(q_nope.dtype)
+            k_nope = (
+                (lat2d @ we)
+                .reshape(1, kn, self.num_heads, 192)
+                .swapaxes(1, 2)
+            )
+            values = (
+                (lat2d @ wu)
+                .reshape(1, kn, self.num_heads, 256)
+                .swapaxes(1, 2)
+            )
+            out = swa_attention_nax_split(
+                q_nope,
+                q_pe,
+                k_nope,
+                k_pe.astype(q_nope.dtype),
+                values,
+                self.scale,
+                self.window,
+                sinks=self.learnable_sink_param,
+                q_offset=kn - q_nope.shape[2],
+            )
+            if out is not None:
+                return out
         keys = mx.concatenate(
             [
                 self.embed_q(latent, transpose=False),

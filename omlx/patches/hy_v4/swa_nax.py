@@ -383,3 +383,174 @@ def swa_attention_nax(
         output_shapes=[q_c.shape],
         output_dtypes=[queries.dtype],
     )[0]
+
+
+# Split-operand variant: reads q_nope[B,H,L,192] + q_pe[B,H,L,64] and
+# k_nope[B,H,Kn,192] + k_pe[B,1,Kn,64] directly without concatenating or
+# broadcasting k_pe 64x (eliminates ~40 ms/chunk copy across 30 SWA layers).
+_SPLIT_SOURCE = (
+    _SOURCE.replace(
+        "    const device T* q_head = q + bh * ulong(L) * D;\n"
+        "    const device T* k_head = k + bh * ulong(Kn) * D;\n"
+        "    const device T* v_head = v + bh * ulong(Kn) * D;\n"
+        "    const device T* qr0 = q_head + ulong(min(qr0_i, L - 1)) * D + fn;\n"
+        "    const device T* qr1 = q_head + ulong(min(qr1_i, L - 1)) * D + fn;",
+        "    constexpr int DN = 192;\n"
+        "    constexpr int DP = 64;\n"
+        "    const device T* qn_head = q_nope + bh * ulong(L) * DN;\n"
+        "    const device T* qp_head = q_pe + bh * ulong(L) * DP;\n"
+        "    const device T* kn_head = k_nope + bh * ulong(Kn) * DN;\n"
+        "    const device T* kp_head = k_pe + ulong(batch) * ulong(Kn) * DP;\n"
+        "    const device T* v_head = v + bh * ulong(Kn) * D;\n"
+        "    const ulong qr0_idx = ulong(min(qr0_i, L - 1));\n"
+        "    const ulong qr1_idx = ulong(min(qr1_i, L - 1));\n"
+        "    const device T* qnr0 = qn_head + qr0_idx * DN + fn;\n"
+        "    const device T* qnr1 = qn_head + qr1_idx * DN + fn;\n"
+        "    const device T* qpr0 = qp_head + qr0_idx * DP + fn;\n"
+        "    const device T* qpr1 = qp_head + qr1_idx * DP + fn;",
+    )
+    .replace(
+        "            const device T* kr0 = k_head + ulong(min(max(kj_base + int(fm), 0), Kn - 1)) * D + fn;\n"
+        "            const device T* kr1 = k_head + ulong(min(max(kj_base + int(fm) + 8, 0), Kn - 1)) * D + fn;\n"
+        "            const device T* kr2 = k_head + ulong(min(max(kj_base + 16 + int(fm), 0), Kn - 1)) * D + fn;\n"
+        "            const device T* kr3 = k_head + ulong(min(max(kj_base + 16 + int(fm) + 8, 0), Kn - 1)) * D + fn;\n"
+        '            _Pragma("clang loop unroll_count(4)")\n'
+        "            for (short kk = 0; kk < D; kk += 16) {\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    qa[j] = qr0[kk + j];\n"
+        "                    qa[4 + j] = qr1[kk + j];\n"
+        "                }\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    kb[j] = kr0[kk + j];\n"
+        "                    kb[4 + j] = kr1[kk + j];\n"
+        "                    kb[8 + j] = kr2[kk + j];\n"
+        "                    kb[12 + j] = kr3[kk + j];\n"
+        "                }\n"
+        "                qk_op.run(qa, kb, sc);\n"
+        "            }",
+        "            const ulong ki0 = ulong(min(max(kj_base + int(fm), 0), Kn - 1));\n"
+        "            const ulong ki1 = ulong(min(max(kj_base + int(fm) + 8, 0), Kn - 1));\n"
+        "            const ulong ki2 = ulong(min(max(kj_base + 16 + int(fm), 0), Kn - 1));\n"
+        "            const ulong ki3 = ulong(min(max(kj_base + 16 + int(fm) + 8, 0), Kn - 1));\n"
+        "            const device T* knr0 = kn_head + ki0 * DN + fn;\n"
+        "            const device T* knr1 = kn_head + ki1 * DN + fn;\n"
+        "            const device T* knr2 = kn_head + ki2 * DN + fn;\n"
+        "            const device T* knr3 = kn_head + ki3 * DN + fn;\n"
+        '            _Pragma("clang loop unroll_count(4)")\n'
+        "            for (short kk = 0; kk < DN; kk += 16) {\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    qa[j] = qnr0[kk + j];\n"
+        "                    qa[4 + j] = qnr1[kk + j];\n"
+        "                }\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    kb[j] = knr0[kk + j];\n"
+        "                    kb[4 + j] = knr1[kk + j];\n"
+        "                    kb[8 + j] = knr2[kk + j];\n"
+        "                    kb[12 + j] = knr3[kk + j];\n"
+        "                }\n"
+        "                qk_op.run(qa, kb, sc);\n"
+        "            }\n"
+        "            const device T* kpr0 = kp_head + ki0 * DP + fn;\n"
+        "            const device T* kpr1 = kp_head + ki1 * DP + fn;\n"
+        "            const device T* kpr2 = kp_head + ki2 * DP + fn;\n"
+        "            const device T* kpr3 = kp_head + ki3 * DP + fn;\n"
+        '            _Pragma("clang loop unroll_count(4)")\n'
+        "            for (short kk = 0; kk < DP; kk += 16) {\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    qa[j] = qpr0[kk + j];\n"
+        "                    qa[4 + j] = qpr1[kk + j];\n"
+        "                }\n"
+        "                for (short j = 0; j < 4; ++j) {\n"
+        "                    kb[j] = kpr0[kk + j];\n"
+        "                    kb[4 + j] = kpr1[kk + j];\n"
+        "                    kb[8 + j] = kpr2[kk + j];\n"
+        "                    kb[12 + j] = kpr3[kk + j];\n"
+        "                }\n"
+        "                qk_op.run(qa, kb, sc);\n"
+        "            }",
+    )
+)
+
+
+@lru_cache(maxsize=8)
+def _split_kernel(has_sinks: bool):
+    inputs = ["q_nope", "q_pe", "k_nope", "k_pe", "v", "params", "scale"]
+    if has_sinks:
+        inputs.append("sinks")
+    hdr = (
+        _HEADER
+        + f"#define HAS_SINKS {1 if has_sinks else 0}\n"
+        + "#define SPLIT_P 0\n"
+        + "#define PT T\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"omlx_hy4_swa_nax_split_s{int(has_sinks)}",
+        input_names=inputs,
+        output_names=["out"],
+        header=hdr,
+        source=_SPLIT_SOURCE,
+    )
+
+
+def swa_attention_nax_split(
+    q_nope: mx.array,
+    q_pe: mx.array,
+    k_nope: mx.array,
+    k_pe: mx.array,
+    values: mx.array,
+    scale: float,
+    window: int,
+    sinks: mx.array | None = None,
+    *,
+    q_offset: int | None = None,
+) -> mx.array | None:
+    """Split-operand ``swa_attention_nax`` for ``nope=192, pe=64, D_v=256``."""
+    if not available() or mx.default_device() != mx.gpu:
+        return None
+    if q_nope.ndim != 4 or q_pe.ndim != 4 or k_nope.ndim != 4 or k_pe.ndim != 4 or values.ndim != 4:
+        return None
+    b, h, length, dn = q_nope.shape
+    kn = k_nope.shape[2]
+    if (
+        dn != 192
+        or q_pe.shape != (b, h, length, 64)
+        or k_nope.shape != (b, h, kn, 192)
+        or k_pe.shape != (b, 1, kn, 64)
+        or values.shape != (b, h, kn, _D)
+        or length <= 0
+        or kn <= 0
+        or window <= 0
+        or q_nope.dtype not in (mx.bfloat16, mx.float16)
+        or q_pe.dtype != q_nope.dtype
+        or k_nope.dtype != q_nope.dtype
+        or k_pe.dtype != q_nope.dtype
+        or values.dtype != q_nope.dtype
+    ):
+        return None
+    if q_offset is None:
+        q_offset = kn - length
+    if q_offset < 0:
+        return None
+    params = mx.array([length, kn, int(window), int(q_offset), h], dtype=mx.int32)
+    scale_arr = mx.array([float(scale)], dtype=mx.float32)
+    has_sinks = sinks is not None
+    inputs = [
+        mx.contiguous(q_nope),
+        mx.contiguous(q_pe),
+        mx.contiguous(k_nope),
+        mx.contiguous(k_pe),
+        mx.contiguous(values),
+        params,
+        scale_arr,
+    ]
+    if has_sinks:
+        inputs.append(mx.contiguous(sinks.astype(mx.float32)))
+    tiles = (length + 31) // 32
+    return _split_kernel(has_sinks)(
+        inputs=inputs,
+        template=[("T", q_nope.dtype)],
+        grid=(tiles * 256, h, b),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, h, length, _D)],
+        output_dtypes=[q_nope.dtype],
+    )[0]
