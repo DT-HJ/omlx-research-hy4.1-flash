@@ -1434,6 +1434,25 @@ class EnginePool:
                     "hy4_engram_ssd_offload",
                     bool(data.get("hy4_engram_ssd_offload", False)),
                 )
+                add(
+                    "hy4_block_fp8_native",
+                    bool(data.get("hy4_block_fp8_native", True)),
+                )
+                add("hy4_sym4_moe", bool(data.get("hy4_sym4_moe", True)))
+                add("hy4_w4a8_prefill", bool(data.get("hy4_w4a8_prefill", False)))
+                add(
+                    "hy4_fp8_w8a8_prefill",
+                    bool(data.get("hy4_fp8_w8a8_prefill", False)),
+                )
+                add("hy4_mla_latent_scheme", data.get("hy4_mla_latent_scheme"))
+                add(
+                    "hy4_dfly_fp8_lm_head",
+                    bool(data.get("hy4_dfly_fp8_lm_head", False)),
+                )
+                add(
+                    "hy4_confidence_cut_threshold",
+                    data.get("hy4_confidence_cut_threshold"),
+                )
             add(
                 "deepseek_v41_ced_prefill_enabled",
                 ced_prefill_on(settings),

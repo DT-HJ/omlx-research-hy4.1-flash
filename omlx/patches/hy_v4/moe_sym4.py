@@ -328,6 +328,11 @@ def _dec_dn_kernel():
     )
 
 
+@cache
+def _limit_array(limit: float) -> mx.array:
+    return mx.array([limit], dtype=mx.float32)
+
+
 def routed_experts_sym4(switch, routed: mx.array, indices: mx.array, scores: mx.array, limit: float):
     """Run bias-free symmetric INT4 routed experts for ``1 <= M <= 8``."""
     m = int(routed.shape[0])
@@ -360,9 +365,9 @@ def routed_experts_sym4(switch, routed: mx.array, indices: mx.array, scores: mx.
     rhs = indices.astype(mx.uint32).reshape(-1)
     use_order = 1 if m > 1 else 0
     order = pair_order(rhs) if use_order else rhs
-    cols_gu, groups_gu = (2, 2)
-    cols_dn, groups_dn = (4, 2) if m == 1 else (2, 4)
-    lim_arr = mx.array([float(limit)], dtype=mx.float32)
+    cols_gu, groups_gu = (1, 4) if m == 1 else (2, 2)
+    cols_dn, groups_dn = (2, 4)
+    lim_arr = _limit_array(float(limit))
 
     hidden = _dec_gu_kernel()(
         inputs=[

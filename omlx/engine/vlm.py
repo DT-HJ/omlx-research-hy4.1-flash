@@ -2304,15 +2304,38 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "hy_v4_flash" and getattr(
                     self._model_settings, "hy4_engram_ssd_offload", False
                 ):
+                    from ..patches.hy_v4 import block_fp8, moe_sym4, w8a8
                     from ..patches.hy_v4.engram_ssd import load
 
-                    return load(
+                    ms = self._model_settings
+                    block_fp8.configure_block_fp8(
+                        bool(getattr(ms, "hy4_block_fp8_native", True))
+                    )
+                    block_fp8.configure_dfly_fp8_lm_head(
+                        bool(getattr(ms, "hy4_dfly_fp8_lm_head", False))
+                    )
+                    moe_sym4.configure_sym4_moe(
+                        bool(getattr(ms, "hy4_sym4_moe", True))
+                    )
+                    moe_sym4.configure_w4a8_prefill(
+                        bool(getattr(ms, "hy4_w4a8_prefill", False))
+                    )
+                    w8a8.configure_fp8_w8a8(
+                        bool(getattr(ms, "hy4_fp8_w8a8_prefill", False))
+                    )
+                    model, processor = load(
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
-                        lazy=getattr(
-                            self._model_settings, "moe_expert_offload_enabled", False
-                        ),
+                        lazy=getattr(ms, "moe_expert_offload_enabled", False),
                     )
+                    lm = getattr(model, "language_model", None)
+                    mla_scheme = getattr(ms, "hy4_mla_latent_scheme", None)
+                    if lm is not None and mla_scheme:
+                        lm.configure_mla_latent_cache(mla_scheme)
+                    conf_cut = getattr(ms, "hy4_confidence_cut_threshold", None)
+                    if lm is not None and conf_cut is not None:
+                        lm.configure_confidence_cut(float(conf_cut))
+                    return model, processor
 
                 if model_type == "deepseek_v41":
                     from ..patches.deepseek_v41.loading import load

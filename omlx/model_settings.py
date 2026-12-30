@@ -570,6 +570,13 @@ class ModelSettings:
     qwen4_ple_ssd_offload: bool = False
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
+    hy4_block_fp8_native: bool = True
+    hy4_sym4_moe: bool = True
+    hy4_w4a8_prefill: bool = False
+    hy4_fp8_w8a8_prefill: bool = False
+    hy4_mla_latent_scheme: Optional[str] = None
+    hy4_dfly_fp8_lm_head: bool = False
+    hy4_confidence_cut_threshold: Optional[float] = None
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
     # last window-size tokens; decoder global KV is the encoder-final
     # projection already produced by the midpoint CSA2 layer.

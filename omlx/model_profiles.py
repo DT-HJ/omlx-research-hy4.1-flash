@@ -117,6 +117,13 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
+        "hy4_block_fp8_native",
+        "hy4_sym4_moe",
+        "hy4_w4a8_prefill",
+        "hy4_fp8_w8a8_prefill",
+        "hy4_mla_latent_scheme",
+        "hy4_dfly_fp8_lm_head",
+        "hy4_confidence_cut_threshold",
         "skip_vision_encoder",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
