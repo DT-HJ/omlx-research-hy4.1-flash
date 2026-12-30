@@ -15,6 +15,7 @@ import numpy as np
 from mlx_vlm.models.base import InputEmbeddingsFeatures
 
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
+from . import block_fp8
 from .config import ModelConfig, TextConfig, VisionConfig
 from .dfly import DFlyConfig, DFlyModel
 from .language import LanguageModel
@@ -35,8 +36,8 @@ _INT4_ZERO_POINT = 8
 _SKIPPED_PREFIXES = (
     "visual.",
     "model.mtp_layers.",
-    "model.dfly_layers.lm_head.",
 )
+_DFLY_LM_HEAD_PREFIX = "model.dfly_layers.lm_head."
 _VISION_PREFIX = "vit."
 _DFLY_PREFIX = "model.dfly_layers."
 _EXPERT_NAMES = ("gate_proj", "up_proj", "down_proj")
@@ -241,6 +242,21 @@ class Model(nn.Module):
         weights = {
             k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
         }
+        keep_dfly_head = (
+            block_fp8.enabled()
+            and block_fp8.use_dfly_lm_head()
+            and isinstance(self.language_model, nn.Module)
+            and "dfly" in self.language_model
+            and f"{_DFLY_LM_HEAD_PREFIX}weight" in weights
+            and weights[f"{_DFLY_LM_HEAD_PREFIX}weight"].dtype == mx.uint8
+            and f"{_DFLY_LM_HEAD_PREFIX}weight_scale" in weights
+        )
+        if not keep_dfly_head:
+            weights = {
+                k: v
+                for k, v in weights.items()
+                if not k.startswith(_DFLY_LM_HEAD_PREFIX)
+            }
         if not self.config.dfly_enable_confidence_head:
             weights = {
                 k: v
@@ -256,18 +272,72 @@ class Model(nn.Module):
         # mlx-vlm's FP8 transform already turned 2D block-FP8 linears into
         # MXFP8 when it ran; keep the routed experts in the same format then.
         experts_mxfp8 = any(k.endswith(".scales") and ".dfly" not in k for k in weights)
+        kept_fp8: dict[str, tuple[mx.array, mx.array]] = {}
+        can_keep_fp8 = (
+            block_fp8.enabled()
+            and not experts_mxfp8
+            and isinstance(self.language_model, nn.Module)
+            and mx.default_device() == mx.gpu
+        )
         for key in [k for k in weights if _fp8_scale_base(k)]:
             base = _fp8_scale_base(key)
             if base in weights and weights[base].dtype == mx.uint8:
-                weights[base] = dequantize_block_fp8(weights[base], weights.pop(key))
+                if (
+                    can_keep_fp8
+                    and weights[base].ndim == 2
+                    and weights[base].shape[0] % _FP8_BLOCK == 0
+                    and weights[base].shape[1] % _FP8_BLOCK == 0
+                    and weights[key].ndim == 2
+                    and weights[key].shape
+                    == (
+                        weights[base].shape[0] // _FP8_BLOCK,
+                        weights[base].shape[1] // _FP8_BLOCK,
+                    )
+                ):
+                    kept_fp8[base] = (weights[base], weights.pop(key))
+                else:
+                    weights[base] = dequantize_block_fp8(weights[base], weights.pop(key))
 
         for i in range(args.num_hidden_layers):
             _sanitize_experts(weights, i, args, experts_mxfp8)
             _split_kv_b(weights, i, args)
         self._sanitize_dfly(weights, args)
 
+        def _remap_fp8_key(raw_key: str) -> str:
+            if raw_key.startswith(_DFLY_PREFIX):
+                rest = raw_key[len(_DFLY_PREFIX) :]
+                if rest and rest[0].isdigit():
+                    rest = "layers." + rest
+                return "dfly." + rest
+            return raw_key
+
+        kept_fp8 = {_remap_fp8_key(rk): val for rk, val in kept_fp8.items()}
+
         out = {}
         for k, v in weights.items():
+            if k in kept_fp8:
+                w_arr, s_arr = kept_fp8[k]
+                if k == "dfly.lm_head.weight":
+                    new_k = "language_model.dfly.lm_head.weight"
+                    n, kk = w_arr.shape
+                    if n % _FP8_BLOCK == 0 and kk % _FP8_BLOCK == 0:
+                        self.language_model.dfly.lm_head = block_fp8.BlockFP8Linear(
+                            n, kk
+                        )
+                        out[new_k] = w_arr
+                        out[new_k + "_scale"] = s_arr.astype(mx.bfloat16)
+                        continue
+                new_k = (
+                    "language_model." + k
+                    if k.startswith(("model.", "lm_head.", "dfly."))
+                    else k
+                )
+                if block_fp8.install_block_fp8(self, new_k, w_arr, s_arr):
+                    out[new_k] = w_arr
+                    out[new_k + "_scale"] = s_arr.astype(mx.bfloat16)
+                else:
+                    out[new_k] = dequantize_block_fp8(w_arr, s_arr)
+                continue
             if k.startswith(("model.", "lm_head.", "dfly.")):
                 k = "language_model." + k
             out[k] = v

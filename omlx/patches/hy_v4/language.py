@@ -709,9 +709,13 @@ class LanguageModel(nn.Module):
             self.config.enable_lm_head_fp32 if draft is None else draft.cfg.lm_head_fp32
         )
         head = (
-            self.model.embed_tokens.as_linear
-            if self.config.tie_word_embeddings
-            else self.lm_head
+            draft.lm_head
+            if draft is not None and "lm_head" in draft
+            else (
+                self.model.embed_tokens.as_linear
+                if self.config.tie_word_embeddings
+                else self.lm_head
+            )
         )
         if fp32 and isinstance(head, nn.Linear):
             return exact.fp32_head(head, hidden)
