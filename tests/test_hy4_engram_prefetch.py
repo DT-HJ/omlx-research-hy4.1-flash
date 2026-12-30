@@ -87,3 +87,45 @@ def test_engram_prefetch_scope_skips_when_verify_armed():
             assert log == []
     finally:
         verify_dispatch.set_armed(False)
+
+
+def test_engram_hash_rows_np_matches_gpu():
+    from omlx.patches.hy_v4.config import TextConfig
+    from omlx.patches.hy_v4.flash import Engram
+
+    cfg = TextConfig(
+        hidden_size=256,
+        num_hidden_layers=4,
+        engram_layer_ids=[2],
+        engram_max_ngram_size=3,
+        engram_n_head_per_ngram=8,
+        engram_n_embed_per_ngram=256,
+        engram_lookup_table_size=1024,
+        engram_pad_id=1,
+        engram_seed=1234,
+        engram_layer_head_vocab_sizes={
+            "2": [
+                [101, 103, 107, 109, 113, 127, 131, 137],
+                [139, 149, 151, 157, 163, 167, 173, 179],
+            ]
+        },
+        hc_mult=4,
+    )
+    eng = Engram(cfg, 2)
+    eng.lookup_table = mx.array(
+        np.random.default_rng(7).integers(0, 300, size=(1024,), dtype=np.int32)
+    )
+    ng = np.random.default_rng(9).integers(0, 1200, size=(1, 128, 3), dtype=np.int32)
+    assert np.array_equal(np.asarray(eng.hash_rows(mx.array(ng))), eng.hash_rows_np(ng))
+
+
+def test_engram_prefetch_scope_releases_carry_once():
+    log = []
+    layers = [_fake_layer(2, log), _fake_layer(12, log)]
+    ngrams = mx.zeros((1, 32, 16), dtype=mx.int32)
+    released = []
+    with engram_prefetch_scope(
+        layers, ngrams, _FakePrefetch(log), carry_release=lambda: released.append(1)
+    ):
+        pass
+    assert released == [1]

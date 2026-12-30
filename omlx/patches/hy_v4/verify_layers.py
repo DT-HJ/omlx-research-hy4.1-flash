@@ -192,9 +192,11 @@ def _build_sliding(block, following):
 class LayerStack:
     """The text model owns its graphs. Cache arrays are explicit inputs."""
 
-    def __init__(self, layers, hidden):
+    def __init__(self, layers, hidden, *, allow_m1: bool = False):
         self.layers = tuple(layers)
-        self.ready = tuple(layer._can_compile_moe(hidden) for layer in layers)
+        self.ready = tuple(
+            layer._can_compile_moe(hidden, allow_m1=allow_m1) for layer in layers
+        )
         self.following = tuple(
             layer if ready and "engram_layer" not in layer else None
             for layer, ready in zip(self.layers[1:], self.ready[1:])
@@ -302,7 +304,8 @@ class LayerStack:
         else:
             keys, values = kv.update_and_fetch(k, kp)
         sliding = (
-            not quant_kv
+            x.shape[1] > 1
+            and not quant_kv
             and attn.kind == "sliding"
             and topk is None
             and isinstance(mask, mx.array)
@@ -325,10 +328,18 @@ class LayerStack:
                 attended = attn._attend_quant_selected(q, qp, kv, topk, mask, sinks)
             else:
                 qkeys, qvalues = kv.dequant_all(dtype=q.dtype)
-                attended = attn._verify(q, qp, qkeys, qvalues, topk, mask, sinks)
+                attended = (
+                    attn._decode(q, qp, qkeys, qvalues, topk, mask, sinks)
+                    if x.shape[1] == 1
+                    else attn._verify(q, qp, qkeys, qvalues, topk, mask, sinks)
+                )
             streams, prepared = graph(attended, *args)
         else:
-            attended = attn._verify(q, qp, keys, values, topk, mask, sinks)
+            attended = (
+                attn._decode(q, qp, keys, values, topk, mask, sinks)
+                if x.shape[1] == 1
+                else attn._verify(q, qp, keys, values, topk, mask, sinks)
+            )
             streams, prepared = graph(attended, *args)
         return streams, prepared, topk
 

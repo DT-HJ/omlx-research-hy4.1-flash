@@ -229,10 +229,15 @@ def _qmv_kernel(m_val: int, use_u4: bool):
     )
 
 
+@cache
+def _shape_params(k: int, n: int) -> mx.array:
+    return mx.array([k, n], dtype=mx.int32)
+
+
 def dequant_fast_bf16(weight: mx.array, scale: mx.array) -> mx.array:
     """Fast LUT expansion of ``[N, K]`` E4M3 + BF16 ``[N/128, K/128]`` scales."""
     n, k = weight.shape
-    params = mx.array([n, k], dtype=mx.int32)
+    params = _shape_params(n, k)
     return _dq_kernel()(
         inputs=[mx.contiguous(weight), mx.contiguous(scale.astype(mx.bfloat16)), params],
         grid=(k // 16, n, 1),
@@ -286,7 +291,7 @@ class BlockFP8Linear(nn.Module):
             return x @ w.T
         if 1 <= m <= 8:
             x2d = mx.contiguous(x.reshape(m, k))
-            params = mx.array([k, n], dtype=mx.int32)
+            params = _shape_params(k, n)
             # uint4 (16 B/lane) is fastest through M=5; uint2 avoids register
             # spills at M=6..8.
             use_u4 = m <= 5

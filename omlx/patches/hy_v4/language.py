@@ -57,15 +57,21 @@ class DecoderLayer(nn.Module):
         if args.engram_layer_ids and layer + 1 in args.engram_layer_ids:
             self.engram_layer = Engram(args, layer + 1)
 
-    def _can_compile_moe(self, x):
+    def _can_compile_moe(self, x, *, allow_m1: bool = False):
         mlp = self.mlp
+        row_ok = verify_dispatch.eligible(x.shape[1]) or (
+            allow_m1
+            and x.shape[1] == 1
+            and mx.default_device() == mx.gpu
+            and not exact.armed()
+        )
         if not (
             x.ndim == 3
             and x.shape[0] == 1
             and x.dtype == mx.bfloat16
             and type(mlp) is MoE
             and not mlp.training
-            and verify_dispatch.eligible(x.shape[1])
+            and row_ok
         ):
             return False
         switch = mlp.switch_mlp
@@ -185,8 +191,9 @@ class TextModel(nn.Module):
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
 
     def reset_projection_state(self) -> None:
-        """Drop the compiled verify stack; it holds the old projections."""
+        """Drop the compiled verify/decode stacks; they hold the old projections."""
         self._verify_stack = None
+        self._m1_stack = None
 
     def _masks(self, h, cache):
         masks = {}
@@ -241,6 +248,28 @@ class TextModel(nn.Module):
                 if stack is None or not stack.matches(self.layers):
                     stack = LayerStack(self.layers, h)
                     object.__setattr__(self, "_verify_stack", stack)
+                if any(stack.ready):
+                    streams = stack(streams, cache, masks, engram_inputs, positions)
+                    return self.norm(self.hc_head(streams))
+            elif (
+                b == 1
+                and length == 1
+                and h.dtype == mx.bfloat16
+                and not self.training
+                and not exact.armed()
+                and not verify_dispatch.armed()
+                and mx.default_device() == mx.gpu
+                and hc_kernels.available()
+                and len(cache) == len(self.layers)
+                and all(
+                    c is not None and not hasattr(_latent_cache(c), "left_padding")
+                    for c in cache
+                )
+            ):
+                stack = self._m1_stack
+                if stack is None or not stack.matches(self.layers):
+                    stack = LayerStack(self.layers, h, allow_m1=True)
+                    object.__setattr__(self, "_m1_stack", stack)
                 if any(stack.ready):
                     streams = stack(streams, cache, masks, engram_inputs, positions)
                     return self.norm(self.hc_head(streams))
@@ -482,7 +511,9 @@ class LanguageModel(nn.Module):
         left = getattr(extent, "left_padding", None)
         if padded_end is None:
             padded_end, left = extent.offset, None
-        if not isinstance(padded_end, int) or padded_end - num_drafts <= 2048:
+        if not isinstance(padded_end, int) or padded_end - num_drafts <= 0:
+            return None
+        if left is not None and padded_end - num_drafts <= 2048:
             return None
         # The accepted row leaves the cache at the same extent as a trim of
         # num_drafts - row. The retained keys themselves are unchanged.
@@ -494,17 +525,20 @@ class LanguageModel(nn.Module):
             if kv.keys is None or kv.values is None or kv.keys.shape[2] < padded_end:
                 return None
             topk = self.layers[index_layer].self_attn._captured_topk
-            if isinstance(topk, list):
-                if len(topk) != width or any(entry is None for entry in topk):
-                    return None
-                topk = mx.stack([entry[0, 0, 0] for entry in topk])
-            elif topk is not None and topk.shape[:3] == (1, 1, width):
-                topk = topk[0, 0]
+            if topk is None and left is None and padded_end <= 2048:
+                index = mx.arange(padded_end, dtype=mx.int32)
             else:
-                return None
-            if topk.shape[-1] != 2048:
-                return None
-            index = mx.take(topk, row, axis=0).reshape(2048)
+                if isinstance(topk, list):
+                    if len(topk) != width or any(entry is None for entry in topk):
+                        return None
+                    topk = mx.stack([entry[0, 0, 0] for entry in topk])
+                elif topk is not None and topk.shape[:3] == (1, 1, width):
+                    topk = topk[0, 0]
+                else:
+                    return None
+                if topk.shape[-1] != 2048:
+                    return None
+                index = mx.take(topk, row, axis=0).reshape(2048)
             if isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
                 if dfly_sparse.available() and kv.scales is not None:
                     histories.append(
@@ -569,6 +603,24 @@ class LanguageModel(nn.Module):
                 topk, pick = topk[row], 0
             if topk is None:
                 # Shorter than the indexer's top-k: every committed slot.
+                if dfly_sparse.available() and end > first:
+                    index = mx.arange(first, end, dtype=mx.int32)
+                    if (
+                        isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache))
+                        and kv.scales is not None
+                    ):
+                        histories.append(
+                            dfly_sparse.SparseInt8History(
+                                kv.keys, kv.scales, kv.values, index, first, end
+                            )
+                        )
+                    else:
+                        histories.append(
+                            dfly_sparse.SparseHistory(
+                                kv.keys, kv.values, index, first, end
+                            )
+                        )
+                    continue
                 if isinstance(kv, (MLALatentInt8Cache, BatchMLALatentInt8Cache)):
                     latent, pe = kv.dequant_all()
                     histories.append(
@@ -852,7 +904,16 @@ class LanguageModel(nn.Module):
                 )
         with exact.scope(inputs if inputs is not None else inputs_embeds, cache):
             hidden = self.model(inputs, cache, inputs_embeds, engram_inputs, positions)
-            logits = None if kwargs.get("skip_logits") else self.project(hidden)
+            if kwargs.get("skip_logits"):
+                logits = None
+            else:
+                keep = kwargs.get("logits_to_keep")
+                proj_hidden = (
+                    hidden[:, -int(keep) :, :]
+                    if keep is not None and 0 < int(keep) < hidden.shape[1]
+                    else hidden
+                )
+                logits = self.project(proj_hidden)
         return LanguageModelOutput(
             logits=logits,
             hidden_states=[hidden] if kwargs.get("return_hidden") else None,

@@ -404,6 +404,14 @@ class _EngramPrefetchScope:
         self.prefetch.submit(self.tables[nxt], self.rows[nxt])
 
 
+def _drain_if_pending(prefetch) -> None:
+    if prefetch is None:
+        return
+    has_pending = getattr(prefetch, "has_pending", None)
+    if callable(has_pending) and has_pending():
+        prefetch.drain()
+
+
 @contextmanager
 def engram_prefetch_scope(
     layers, ngrams, prefetch: EngramPrefetch | None, *, carry_release=None
@@ -426,8 +434,7 @@ def engram_prefetch_scope(
     # On multi-row verify blocks, synchronous pre-eval + C++ row reads add
     # ~4 ms on warm page-cache hits; keep LayerStack's existing async_eval path.
     if verify_dispatch.armed():
-        if prefetch is not None:
-            prefetch.drain()
+        _drain_if_pending(prefetch)
         if carry_release is not None:
             carry_release()
         yield
@@ -437,8 +444,8 @@ def engram_prefetch_scope(
     mx.eval(*[rows for _, rows in entries])
     use_start = all(rows.size <= ADVISE_MAX_ROWS for _, rows in entries)
     active_prefetch = None if use_start else prefetch
-    if use_start and prefetch is not None:
-        prefetch.drain()
+    if use_start:
+        _drain_if_pending(prefetch)
     scope = _EngramPrefetchScope(entries, active_prefetch, carry_release=carry_release)
     prev = getattr(_PREFETCH_LOCAL, "scope", None)
     _PREFETCH_LOCAL.scope = scope
