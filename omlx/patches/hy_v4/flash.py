@@ -237,7 +237,10 @@ class CompressedIndexer(nn.Module):
         own = slots // self.ratio
         keep = min(self.group_topk - 1, count)
         expand = mx.arange(self.ratio)
-        native = self._native_select(q, groups, w, own, valid, keep)
+        has_left = getattr(cache, "left_padding", None) is not None
+        native = self._native_select(
+            q, groups, w, own, valid, keep, start, left if has_left else None, total
+        )
         if native is not None:
             chosen, picked = native
             picks = mx.where(picked, left[:, None, None] + chosen * self.ratio, total)
@@ -287,7 +290,9 @@ class CompressedIndexer(nn.Module):
         indices = out[0] if len(out) == 1 else mx.concatenate(out, axis=1)
         return indices[:, None].astype(mx.int32)
 
-    def _native_select(self, q, groups, w, own, valid, keep):
+    def _native_select(
+        self, q, groups, w, own, valid, keep, start=None, left=None, total=None
+    ):
         """(groups [B, L, keep], usable mask) on the sparse_index kernels.
 
         The native top-k takes 512 columns, one more than the closed groups a
@@ -295,6 +300,19 @@ class CompressedIndexer(nn.Module):
         """
         if keep + 1 not in indexing.NATIVE_TOPK or groups.shape[1] < keep + 1:
             return None
+        if q.shape[0] == 1 and start is not None and total is not None:
+            left_0 = 0 if left is None else int(left[0].item())
+            fused = indexing.select_compressed_nax(
+                q,
+                groups,
+                w,
+                int(start) - left_0,
+                (int(total) - left_0) // self.ratio,
+                self.ratio,
+                keep + 1,
+            )
+            if fused is not None:
+                return fused
         scores = indexing.scores(q, groups[:, None], w, causal=False)
         if scores is None:
             scores = indexing.decode_batch_scores(q, groups[:, None], w)
