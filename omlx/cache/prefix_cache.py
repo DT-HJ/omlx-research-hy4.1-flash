@@ -2827,12 +2827,19 @@ class BlockAwarePrefixCache(CacheManager):
                     # PoolingCache fails this check (its first element buf_kv
                     # is 3D), so a CacheList containing a PoolingCache falls
                     # to the non-sliceable last-block-only branch below.
-                    all_sub_sliceable = all(
-                        isinstance(ss, (list, tuple))
-                        and len(ss) >= 2
-                        and hasattr(ss[0], "shape")
-                        and len(ss[0].shape) == 4
-                        for ss in state
+                    all_sub_sliceable = (
+                        not any(
+                            name in _PM_BOUNDARY_SUB_CLASSES
+                            or CacheTypeRegistry.is_rotating_family(name)
+                            for name in sub_class_names
+                        )
+                        and all(
+                            isinstance(ss, (list, tuple))
+                            and len(ss) >= 2
+                            and hasattr(ss[0], "shape")
+                            and len(ss[0].shape) == 4
+                            for ss in state
+                        )
                     )
 
                     def _wrap_sub_marker(sub_idx, elements, storage_class_name=None):
@@ -4229,6 +4236,7 @@ class BlockAwarePrefixCache(CacheManager):
                         "ArraysCache",
                         "SizedArraysCache",
                         "BatchPoolingCache",
+                        "CompressedIndexCache",
                     }
 
                     def _is_non_sliceable_sub_class(class_name: str) -> bool:

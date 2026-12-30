@@ -585,6 +585,7 @@ _CACHELIST_NON_SLICEABLE_SUB_CLASSES = frozenset(
         "SizedArraysCache",
         "PoolingCache",
         "BatchPoolingCache",
+        "CompressedIndexCache",
         "RotatingKVCache",
         "BatchRotatingKVCache",
         "PrefillReadyRotatingKVCache",
@@ -595,7 +596,12 @@ _CACHELIST_NON_SLICEABLE_SUB_CLASSES = frozenset(
 _ARRAYS_SUB_CLASSES = frozenset({"ArraysCache", "SizedArraysCache"})
 _POOLING_SUB_CLASSES = frozenset({"PoolingCache", "BatchPoolingCache"})
 # Keep boundary eligibility separate from signature subtype classification.
-_PM_BOUNDARY_SUB_CLASSES = _ARRAYS_SUB_CLASSES | _POOLING_SUB_CLASSES
+# CompressedIndexCache stores ratio-pooled groups (length offset // ratio) plus
+# a rolling raw tail window, so it must be snapshotted at boundaries rather
+# than sliced by token index along axis 2.
+_PM_BOUNDARY_SUB_CLASSES = (
+    _ARRAYS_SUB_CLASSES | _POOLING_SUB_CLASSES | frozenset({"CompressedIndexCache"})
+)
 # Sliceable KV sub-cache classes inside a CacheList (4D sequence tensors).
 # Shared with prefix_cache.cachelist_pm_member_plan (single source so the
 # class-level expectation and the shape-level store plan cannot drift).
@@ -603,7 +609,9 @@ _PM_BOUNDARY_SUB_CLASSES = _ARRAYS_SUB_CLASSES | _POOLING_SUB_CLASSES
 # packed/scale/bias arrays, so the 4D shape plan can never classify it as
 # sliceable — listing it here would stamp an @pm expectation that stores can
 # never satisfy, sweeping every block on each restart.
-_PM_SLICEABLE_SUB_CLASSES = frozenset({"KVCache", "BatchKVCache"})
+_PM_SLICEABLE_SUB_CLASSES = frozenset(
+    {"KVCache", "BatchKVCache", "MLALatentInt8Cache"}
+)
 
 # Storage-layout token appended to a mixed CacheList layer's subtype
 # descriptor when the layer uses per-member block storage. Part of the

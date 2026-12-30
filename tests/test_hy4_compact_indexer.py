@@ -261,3 +261,176 @@ def test_compact_index_cache_memory_savings():
     mx.eval(compact.values, compact.keys, plain.keys, plain.values)
     # 8192 tokens: compact holds 2048 groups + 512 tail = 640 KiB vs 4096 KiB (>6x smaller).
     assert compact.nbytes * 6 < plain.nbytes
+
+
+def test_compact_index_cachelist_partial_prefix_restore_uses_pm_boundary(tmp_path):
+    """Regression: CompressedIndexCache must never be sliced by token index inside CacheList."""
+    from unittest.mock import MagicMock
+
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import (
+        PagedSSDCacheManager,
+        cachelist_pm_class_eligible,
+    )
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache, cachelist_pm_member_plan
+    from omlx.patches.hy_v4.latent_cache import MLALatentInt8Cache
+
+    apply_patch()
+    assert cachelist_pm_class_eligible(["KVCache", "CompressedIndexCache", "KVCache"])
+    assert cachelist_pm_class_eligible(
+        ["MLALatentInt8Cache", "CompressedIndexCache", "KVCache"]
+    )
+
+    block_size = 16
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_cache",
+        max_size_bytes=64 * 1024 * 1024,
+        hot_cache_max_bytes=16 * 1024 * 1024,
+        hot_cache_only=True,
+        expected_model_name="test-hy4",
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="test-hy4",
+        initial_blocks=32,
+    )
+    model = MagicMock()
+    model.layers = [MagicMock()]
+    model.args.num_hidden_layers = 1
+    pc = BlockAwarePrefixCache(
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    try:
+        for use_int8 in (False, True):
+            full_len = 52
+            hit_len = 48
+            kv = MLALatentInt8Cache() if use_int8 else KVCache()
+            if use_int8:
+                kv.update_quant(
+                    mx.repeat(
+                        mx.arange(full_len, dtype=mx.float32).reshape(1, 1, full_len, 1),
+                        16,
+                        axis=-1,
+                    ).astype(mx.bfloat16),
+                    mx.zeros((1, 1, full_len, 8), dtype=mx.bfloat16),
+                )
+            else:
+                kv.update_and_fetch(
+                    mx.repeat(
+                        mx.arange(full_len, dtype=mx.float32).reshape(1, 1, full_len, 1),
+                        16,
+                        axis=-1,
+                    ).astype(mx.bfloat16),
+                    mx.zeros((1, 1, full_len, 8), dtype=mx.bfloat16),
+                )
+            idx = CompressedIndexCache(ratio=4, tail_limit=16, tail_slack=4)
+            idx.append(
+                mx.repeat(
+                    mx.arange(full_len, dtype=mx.float32).reshape(1, full_len, 1),
+                    8,
+                    axis=-1,
+                ).astype(mx.bfloat16),
+                mx.repeat(
+                    mx.arange(full_len // 4, dtype=mx.float32).reshape(
+                        1, full_len // 4, 1
+                    ),
+                    8,
+                    axis=-1,
+                ).astype(mx.bfloat16),
+            )
+            hist = KVCache()
+            hist.update_and_fetch(
+                mx.arange(full_len, dtype=mx.int32).reshape(1, 1, full_len, 1),
+                mx.zeros((1, 1, full_len, 3), dtype=mx.int32),
+            )
+            cl_handler = CacheTypeRegistry.get_handler_by_class_name("CacheList")
+
+            def _extract_cl(cache_list):
+                sd = cl_handler.extract_state(cache_list)
+                return [
+                    {
+                        "state": list(sd["sub_states"]),
+                        "meta_state": (
+                            list(sd["sub_class_names"]),
+                            list(sd["sub_meta_states"]),
+                        ),
+                        "class_name": "CacheList",
+                        "cache_type": "CacheList",
+                    }
+                ]
+
+            cl = CacheList(kv, idx, hist)
+            extracted = _extract_cl(cl)
+            sub_names = extracted[0]["meta_state"][0]
+            assert cachelist_pm_member_plan(sub_names, extracted[0]["state"]) == [
+                "slice",
+                "boundary",
+                "slice",
+            ]
+
+            snaps = {}
+            for b_end in (16, 32, 48):
+                b_kv = MLALatentInt8Cache() if use_int8 else KVCache()
+                if use_int8:
+                    b_kv.state = (
+                        kv._q_latent[:, :, :b_end, :],
+                        kv._scales[:, :, :b_end, :],
+                        kv._k_pe[:, :, :b_end, :],
+                    )
+                else:
+                    b_kv.keys = kv.keys[:, :, :b_end, :]
+                    b_kv.values = kv.values[:, :, :b_end, :]
+                    b_kv.offset = b_end
+                b_idx = CompressedIndexCache(ratio=4, tail_limit=16, tail_slack=4)
+                b_idx.append(
+                    mx.repeat(
+                        mx.arange(b_end, dtype=mx.float32).reshape(1, b_end, 1),
+                        8,
+                        axis=-1,
+                    ).astype(mx.bfloat16),
+                    mx.repeat(
+                        mx.arange(b_end // 4, dtype=mx.float32).reshape(
+                            1, b_end // 4, 1
+                        ),
+                        8,
+                        axis=-1,
+                    ).astype(mx.bfloat16),
+                )
+                b_hist = KVCache()
+                b_hist.keys = hist.keys[:, :, :b_end, :]
+                b_hist.values = hist.values[:, :, :b_end, :]
+                b_hist.offset = b_end
+                snaps[b_end] = _extract_cl(CacheList(b_kv, b_idx, b_hist))
+
+            seed_tokens = [100 + (1000 if use_int8 else 0) + i for i in range(full_len)]
+            query_tokens = seed_tokens[:hit_len] + [999, 998, 997, 996]
+            pc.store_cache(
+                f"seed_{int(use_int8)}",
+                seed_tokens,
+                extracted,
+                boundary_snapshots=snaps,
+            )
+            bt, rem = pc.fetch_cache(f"query_{int(use_int8)}", query_tokens)
+            assert bt is not None and bt.num_tokens == hit_len and len(rem) == 4
+            restored = pc.reconstruct_cache(bt)
+            assert restored is not None
+            r_kv, r_idx, r_hist = restored[0].caches
+            assert r_kv.offset == hit_len
+            assert r_hist.offset == hit_len
+            assert isinstance(r_idx, CompressedIndexCache)
+            assert r_idx.offset == hit_len
+            assert r_idx.num_groups == hit_len // 4
+            assert r_idx.tail_len == 16
+            assert mx.array_equal(
+                r_idx.values[0, 0, :, 0],
+                mx.arange(hit_len // 4, dtype=mx.float32).astype(mx.bfloat16),
+            ).item()
+            assert mx.array_equal(
+                r_idx.keys[0, 0, :, 0],
+                mx.arange(hit_len - 16, hit_len, dtype=mx.float32).astype(mx.bfloat16),
+            ).item()
+    finally:
+        ssd.close()
