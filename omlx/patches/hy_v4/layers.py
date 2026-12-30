@@ -32,6 +32,7 @@ from .config import TextConfig
 from .flash import CompressedIndexer
 from .latent_cache import BatchMLALatentInt8Cache, MLALatentInt8Cache
 from .rope import TrailingRoPE, rotate
+from .swa_nax import swa_attention_nax
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
 from .verify_sparse import attend_int8 as attend_sparse_verify_int8
@@ -760,7 +761,16 @@ class Attention(nn.Module):
         elif length <= _VERIFY_ROWS:
             out = self._verify(q_nope, q_pe, latent, k_pe, topk, mask, sinks)
         else:
-            out = self._prefill(q_nope, q_pe, latent, k_pe, topk, mask, sinks)
+            out = self._prefill(
+                q_nope,
+                q_pe,
+                latent,
+                k_pe,
+                topk,
+                mask,
+                sinks,
+                batched=hasattr(kv_cache, "left_padding"),
+            )
         if return_values:
             return (out, gate), topk
         return self._project_output(out, gate), topk
@@ -1030,7 +1040,9 @@ class Attention(nn.Module):
         )
         return self.unembed_out(out)
 
-    def _prefill(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
+    def _prefill(
+        self, q_nope, q_pe, latent, k_pe, topk, mask, sinks, *, batched: bool = False
+    ):
         if topk is not None:
             out = self._sparse_kernel(q_nope, q_pe, latent, k_pe, topk)
             if out is not None:
@@ -1052,8 +1064,27 @@ class Attention(nn.Module):
         )
         values = self.unembed_out(latent)
         queries = mx.concatenate([q_nope, q_pe], axis=-1)
-        # Sliding windows keep the block-mask kernel on M5 too: it skips the
-        # blocks outside the window (measured 7.4 ms against 9.7 ms fused).
+        if (
+            self.kind == "sliding"
+            and topk is None
+            and not batched
+            and self.window is not None
+            and queries.shape[0] == 1
+            and queries.dtype in (mx.float16, mx.bfloat16)
+            and _nax_host()
+        ):
+            out = swa_attention_nax(
+                queries,
+                keys.astype(queries.dtype),
+                values.astype(queries.dtype),
+                self.scale,
+                self.window,
+                sinks=self.learnable_sink_param,
+                q_offset=total - queries.shape[2],
+            )
+            if out is not None:
+                return out
+        # Non-sliding fallback on M5 uses MLX's fused tensor-unit kernel.
         if (
             self.kind != "sliding"
             and queries.dtype in (mx.float16, mx.bfloat16)
