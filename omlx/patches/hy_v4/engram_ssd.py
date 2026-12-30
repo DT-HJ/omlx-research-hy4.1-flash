@@ -100,8 +100,12 @@ class _Load:
         self.plan = plan
         self.readers = {}
         self.prefetch = None
+        self.next_prefetch = None
 
     def close(self):
+        if self.next_prefetch is not None:
+            self.next_prefetch.close()
+            self.next_prefetch = None
         if self.prefetch is not None:
             self.prefetch.close()
             self.prefetch = None
@@ -248,7 +252,9 @@ def load(model_path, *, trust_remote_code=False, lazy=False):
     from ..deepseek_v41.storage import EngramPrefetch
 
     state.prefetch = EngramPrefetch()
+    state.next_prefetch = EngramPrefetch()
     model.language_model.model._engram_prefetch = state.prefetch
+    model.language_model.model._engram_next_prefetch = state.next_prefetch
     model._omlx_engram_ssd = state
     logger.info(
         "Hy4 Engram SSD offload: %d tables, %.2f GiB",

@@ -374,14 +374,21 @@ _PREFETCH_LOCAL = local()
 
 
 class _EngramPrefetchScope:
-    def __init__(self, entries, prefetch):
+    def __init__(self, entries, prefetch, carry_release=None):
         self.rows = {eng.layer_id: rows for eng, rows in entries}
         self.order = [eng.layer_id for eng, _ in entries]
         self.tables = {
             eng.layer_id: eng.multi_head_embedding.embedding for eng, _ in entries
         }
         self.prefetch = prefetch
+        self.carry_release = carry_release
+        self._carry_released = False
         self.started_tables = []
+
+    def release_carry(self):
+        if self.carry_release is not None and not self._carry_released:
+            self._carry_released = True
+            self.carry_release()
 
     def advance(self, layer_id):
         if self.prefetch is None:
@@ -391,13 +398,16 @@ class _EngramPrefetchScope:
         except ValueError:
             return
         if pos + 1 >= len(self.order):
+            self.release_carry()
             return
         nxt = self.order[pos + 1]
         self.prefetch.submit(self.tables[nxt], self.rows[nxt])
 
 
 @contextmanager
-def engram_prefetch_scope(layers, ngrams, prefetch: EngramPrefetch | None):
+def engram_prefetch_scope(
+    layers, ngrams, prefetch: EngramPrefetch | None, *, carry_release=None
+):
     """Prehash all disk-backed Engram layers and overlap SSD reads with compute."""
     disk = []
     for layer in layers:
@@ -408,12 +418,18 @@ def engram_prefetch_scope(layers, ngrams, prefetch: EngramPrefetch | None):
         if isinstance(table, DiskEngramEmbedding) and table._resident is None:
             disk.append(eng)
     if not disk or ngrams is None:
+        if carry_release is not None:
+            carry_release()
         yield
         return
 
     # On multi-row verify blocks, synchronous pre-eval + C++ row reads add
     # ~4 ms on warm page-cache hits; keep LayerStack's existing async_eval path.
     if verify_dispatch.armed():
+        if prefetch is not None:
+            prefetch.drain()
+        if carry_release is not None:
+            carry_release()
         yield
         return
 
@@ -421,7 +437,9 @@ def engram_prefetch_scope(layers, ngrams, prefetch: EngramPrefetch | None):
     mx.eval(*[rows for _, rows in entries])
     use_start = all(rows.size <= ADVISE_MAX_ROWS for _, rows in entries)
     active_prefetch = None if use_start else prefetch
-    scope = _EngramPrefetchScope(entries, active_prefetch)
+    if use_start and prefetch is not None:
+        prefetch.drain()
+    scope = _EngramPrefetchScope(entries, active_prefetch, carry_release=carry_release)
     prev = getattr(_PREFETCH_LOCAL, "scope", None)
     _PREFETCH_LOCAL.scope = scope
     try:
@@ -440,6 +458,7 @@ def engram_prefetch_scope(layers, ngrams, prefetch: EngramPrefetch | None):
         _PREFETCH_LOCAL.scope = prev
         if active_prefetch is not None:
             active_prefetch.drain()
+        scope.release_carry()
         for table in scope.started_tables:
             table._started = None
 
@@ -487,6 +506,7 @@ class Engram(nn.Module):
         self.unified_per_hc_scales = [mx.zeros((d,)) for _ in range(self.hc_mult)]
         self._multipliers = None
         self._multipliers_source = None
+        self._np_hash_cache = None
 
     def multipliers(self) -> mx.array:
         table = self.lookup_table
@@ -498,6 +518,32 @@ class Engram(nn.Module):
             self._multipliers = mx.array(drawn * 2 + 1, dtype=mx.int64)
             self._multipliers_source = table
         return self._multipliers
+
+    def hash_rows_np(self, ngrams: np.ndarray) -> np.ndarray:
+        """Host NumPy equivalent of :meth:`hash_rows` for async carry prefetch."""
+        table = self.lookup_table
+        cached = self._np_hash_cache
+        if cached is None or cached[0] is not table:
+            mult = np.asarray(self.multipliers(), dtype=np.int64)
+            table_np = np.asarray(table, dtype=np.int32)
+            moduli_np = np.asarray(self._moduli, dtype=np.int64)
+            offsets_np = np.asarray(self._offsets, dtype=np.int64)
+            cached = (table, table_np, mult, moduli_np, offsets_np)
+            self._np_hash_cache = cached
+        _, table_np, mult, moduli_np, offsets_np = cached
+        size = table_np.shape[0]
+        ids = np.asarray(ngrams, dtype=np.int32)
+        compressed = table_np[np.minimum(ids, size - 1)]
+        compressed = np.where(ids < size, compressed, table_np[self.pad_id])
+        mixed = compressed.astype(np.int64) * mult
+        heads = []
+        for order in range(2, self.max_order + 1):
+            mix = mixed[..., 0]
+            for j in range(1, order):
+                mix = np.bitwise_xor(mix, mixed[..., j])
+            lo = (order - 2) * self.heads_per_order
+            heads.append(mix[..., None] % moduli_np[lo : lo + self.heads_per_order])
+        return (np.concatenate(heads, axis=-1) + offsets_np).astype(np.int32)
 
     def hash_rows(self, ngrams: mx.array) -> mx.array:
         """[B, L, max_order] token ids -> [B, L, heads] table rows."""
