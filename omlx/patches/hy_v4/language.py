@@ -18,7 +18,7 @@ from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController, ConfidenceCut
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
-from . import dfly_sparse, exact, verify_dispatch
+from . import dfly_sparse, exact, moe_sym4, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer, Engram, engram_prefetch_scope
@@ -74,10 +74,18 @@ class DecoderLayer(nn.Module):
         projs = switch.projections()
         if type(switch) is SwitchGLU:
             return all(
-                type(proj) is QuantizedSwitchLinear
-                and proj.mode == "affine"
-                and proj.bits in (4, 5, 6, 8)
-                and proj.group_size in (32, 64, 128)
+                (
+                    type(proj) is QuantizedSwitchLinear
+                    and proj.mode == "affine"
+                    and proj.bits in (4, 5, 6, 8)
+                    and proj.group_size in (32, 64, 128)
+                )
+                or (
+                    type(proj) is moe_sym4.SymmetricInt4SwitchLinear
+                    and proj.mode == "sym4"
+                    and proj.bits == 4
+                    and proj.group_size == 128
+                )
                 for proj in projs
             )
         return (

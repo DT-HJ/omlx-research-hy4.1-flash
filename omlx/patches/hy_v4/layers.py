@@ -26,7 +26,7 @@ from ..glm_moe_dsa.sparse_mla_nax import (
     sparse_mla_attention_nax,
     sparse_mla_attention_nax_int8,
 )
-from . import exact, indexing, verify_dispatch
+from . import exact, indexing, moe_sym4, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -352,12 +352,21 @@ class MoE(nn.Module):
             y = self._exact_experts(routed, inds, weights)
         else:
             y = None
-            if verify_dispatch.eligible(routed.shape[0]):
-                activation = getattr(self.switch_mlp, "activation", None)
-                if type(activation) is ClampedSwiGLU and activation.limit is not None:
-                    y = routed_experts(
-                        self.switch_mlp, routed, inds, weights, activation.limit
+            activation = getattr(self.switch_mlp, "activation", None)
+            limit = activation.limit if type(activation) is ClampedSwiGLU else None
+            if moe_sym4.is_sym4_switch(self.switch_mlp):
+                if routed.shape[0] <= 8 and limit is not None:
+                    y = moe_sym4.routed_experts_sym4(
+                        self.switch_mlp, routed, inds, weights, limit
                     )
+                elif routed.shape[0] > 8:
+                    y = moe_sym4.prefill_experts_sym4(
+                        self.switch_mlp, routed, inds, weights, limit
+                    )
+            elif verify_dispatch.eligible(routed.shape[0]) and limit is not None:
+                y = routed_experts(
+                    self.switch_mlp, routed, inds, weights, limit
+                )
             if y is None:
                 y = self.switch_mlp(routed, inds, scores=weights, weighted_sum=True)
             if y.ndim == routed.ndim + 1:
