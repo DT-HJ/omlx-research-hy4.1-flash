@@ -535,6 +535,10 @@ class Engram(nn.Module):
                     # they're ready, while the GPU starts the completed prefix.
                     mx.async_eval(rows)
                     mx.async_eval(streams)
+        elif scope.prefetch is not None:
+            # Submit all layers built so far so the GPU computes while the host
+            # waits for this Engram table's SSD read.
+            mx.async_eval(streams)
         x = self.lookup(rows).astype(dtype)
         if scope is not None:
             scope.advance(self.layer_id)
