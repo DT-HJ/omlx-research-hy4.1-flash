@@ -619,11 +619,14 @@ class Attention(nn.Module):
             return cache, None
         return cache[0], (cache[1] if len(cache.caches) > 1 else None)
 
-    def _project_inputs(self, x, *, norm_latent: bool = True):
+    def _project_inputs(
+        self, x, *, norm_latent: bool = True, apply_sigmoid: bool = True
+    ):
         b, length, _ = x.shape
-        gate = mx.sigmoid(exact.linear(self.linear_gate, x)).reshape(
-            b, length, self.num_heads, self.v_head_dim
-        )
+        gate = exact.linear(self.linear_gate, x)
+        if apply_sigmoid:
+            gate = mx.sigmoid(gate)
+        gate = gate.reshape(b, length, self.num_heads, self.v_head_dim)
         qr = self.q_a_layernorm(exact.linear(self.q_a_proj, x))
         q = exact.linear(self.q_b_proj, qr)
         q = q.reshape(b, length, self.num_heads, -1).swapaxes(1, 2)
@@ -680,9 +683,26 @@ class Attention(nn.Module):
         is_exact = exact.block(x)
         is_quant = isinstance(kv_peek, (MLALatentInt8Cache, BatchMLALatentInt8Cache))
         use_fused_quant = is_quant and not is_exact and self.rank == 512
+        defer_gate_sigmoid = (
+            not is_exact
+            and not return_values
+            and b == 1
+            and length >= 128
+            and mx.default_device() == mx.gpu
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and isinstance(self.o_proj, block_fp8.BlockFP8Linear)
+            and w8a8.enabled()
+            and self.v_head_dim % 128 == 0
+            and self.o_proj.weight.shape[0] % 128 == 0
+            and self.o_proj.weight.shape[1] == self.num_heads * self.v_head_dim
+        )
         kv_cache, topk, gate, q_nope, q_pe, latent, k_pe, sinks = self._prepare_cache(
             x,
-            self._project_inputs(x, norm_latent=not use_fused_quant),
+            self._project_inputs(
+                x,
+                norm_latent=not use_fused_quant,
+                apply_sigmoid=not defer_gate_sigmoid,
+            ),
             mask,
             cache,
             prev_topk,
@@ -761,7 +781,7 @@ class Attention(nn.Module):
                     )
             if return_values:
                 return (out, gate), topk
-            return self._project_output(out, gate), topk
+            return self._project_output(out, gate, apply_sigmoid=defer_gate_sigmoid), topk
         if kv_cache is not None:
             latent, k_pe = kv_cache.update_and_fetch(latent, k_pe)
 
@@ -782,18 +802,24 @@ class Attention(nn.Module):
             )
         if return_values:
             return (out, gate), topk
-        return self._project_output(out, gate), topk
+        return self._project_output(out, gate, apply_sigmoid=defer_gate_sigmoid), topk
 
-    def _project_output(self, values, gate):
+    def _project_output(self, values, gate, *, apply_sigmoid: bool = False):
         b, length = gate.shape[:2]
         if isinstance(self.o_proj, block_fp8.BlockFP8Linear):
             fused = w8a8.linear_fp8_gated_w8a8(
-                values, gate, self.o_proj.weight, self.o_proj.weight_scale
+                values,
+                gate,
+                self.o_proj.weight,
+                self.o_proj.weight_scale,
+                apply_sigmoid=apply_sigmoid,
             )
             if fused is not None:
                 if "post_proj_norm" in self:
                     fused = self.post_proj_norm(fused)
                 return fused
+        if apply_sigmoid:
+            gate = mx.sigmoid(gate)
         out = values.swapaxes(1, 2) * gate
         out = self.o_proj(out.reshape(b, length, -1))
         if "post_proj_norm" in self:

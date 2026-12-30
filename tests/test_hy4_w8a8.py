@@ -66,6 +66,16 @@ def test_w8a8_fused_gated_o_proj_parity():
         mx.eval(ref, got)
         assert got.shape == (1, m, n)
         assert _cos(ref, got) > 0.9998
+        raw_gate = (mx.random.normal((1, m, h, d)) * 2.0).astype(mx.bfloat16)
+        sig_ref = (values.swapaxes(1, 2) * mx.sigmoid(raw_gate)).reshape(
+            1, m, k
+        ) @ dequantize_block_fp8(raw, sc).T
+        got_sig = w8a8.linear_fp8_gated_w8a8(
+            values, raw_gate, raw, sc, apply_sigmoid=True
+        )
+        assert got_sig is not None
+        mx.eval(sig_ref, got_sig)
+        assert _cos(sig_ref, got_sig) > 0.9998
         # Ensure BlockFP8Linear respects toggle cleanly
         lin = block_fp8.BlockFP8Linear(n, k)
         lin.weight, lin.weight_scale = raw, sc

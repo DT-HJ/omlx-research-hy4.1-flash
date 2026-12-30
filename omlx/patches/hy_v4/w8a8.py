@@ -128,10 +128,17 @@ _GATED_X_TO_I8_SRC = r"""
     const size_t g_off = size_t(m) * size_t(H) * size_t(D) + size_t(col);
     const vec<T, 4> vv = *reinterpret_cast<const device vec<T, 4>*>(values + v_off);
     const vec<T, 4> vg = *reinterpret_cast<const device vec<T, 4>*>(gate + g_off);
-    const float f0 = float(vv[0]) * float(vg[0]);
-    const float f1 = float(vv[1]) * float(vg[1]);
-    const float f2 = float(vv[2]) * float(vg[2]);
-    const float f3 = float(vv[3]) * float(vg[3]);
+    float f[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float gv = float(vg[i]);
+        if (APPLY_SIG) {
+            const float a = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+            gv = gv < 0.0f ? a : 1.0f - a;
+        }
+        f[i] = float(vv[i]) * gv;
+    }
+    const float f0 = f[0], f1 = f[1], f2 = f[2], f3 = f[3];
     float amax = metal::max(metal::max(metal::abs(f0), metal::abs(f1)),
                             metal::max(metal::abs(f2), metal::abs(f3)));
     amax = simd_max(amax);
@@ -393,7 +400,12 @@ def linear_fp8_w8a8(x: mx.array, w_fp8: mx.array, w_scale: mx.array) -> mx.array
 
 
 def linear_fp8_gated_w8a8(
-    values: mx.array, gate: mx.array, w_fp8: mx.array, w_scale: mx.array
+    values: mx.array,
+    gate: mx.array,
+    w_fp8: mx.array,
+    w_scale: mx.array,
+    *,
+    apply_sigmoid: bool = False,
 ) -> mx.array | None:
     """Fused ``(values.swapaxes(1,2) * gate).reshape(B, L, H*D) @ w.T`` via W8A8."""
     if values.ndim != 4 or gate.ndim != 4 or values.shape[0] != 1:
@@ -422,7 +434,14 @@ def linear_fp8_gated_w8a8(
     kg = k // 128
     xa, sx = k_gx2i8(
         inputs=[values, gate],
-        template=[("T", values.dtype), ("M", m), ("K", k), ("H", h), ("D", d)],
+        template=[
+            ("T", values.dtype),
+            ("M", m),
+            ("K", k),
+            ("H", h),
+            ("D", d),
+            ("APPLY_SIG", 1 if apply_sigmoid else 0),
+        ],
         grid=(((m + 7) // 8) * 256, kg, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(m, k), (kg, m)],
