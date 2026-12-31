@@ -1,3 +1,140 @@
+# oMLX — Hy4.1 Flash Optimization Fork (`omlx-research-hy4.1-flash`)
+
+Experimental public fork of [`jundot/omlx`](https://github.com/jundot/omlx) containing **only Hy4.1 Flash (`hy_v4_flash`) patches**, rebased onto upstream `main` **`8d0ed701`** (`0.8.10.dev2`, 2026-12-31). Non-Hy4 patches (Qwen4, Muse Glimmer, usage logging, sidecar overrides) are excluded.
+
+> **Scope & trade-off note:** 29 commits (50 files, `+9,090 / -255` lines; 24 `mx.fast.metal_kernel` sites). Benchmarked only on **Apple M5 Max 40c (128 GiB), macOS 27.3.1, MLX 0.33.0**. This fork is intended for experimentation and reproducible Hy4.1 Flash serving rather than as a single upstream PR.
+
+## Changes vs upstream `main` (`8d0ed701`)
+
+| # | Area | Change (summary) | Default / Mode |
+|---:|---|---|---|
+| 1 | `block_fp8` | Keep `128×128` block-FP8 attention/DFly weights native (`-4.55 GiB`) with constant-LUT QMV (`M=1–8`) and fast BF16 prefill expand | `hy4_block_fp8_native: true` |
+| 2 | `engram_ssd` load | Skip `mlx_vlm` eager FP8 dequantization during load (`2.07×` faster load, `-9.23 GiB` load peak); resolve symlinks in shard lookup | On with `block_fp8` |
+| 3 | `moe_sym4` (A16) | Drop materialized `-8 * scales` MoE expert biases (`-2.16 GiB`) with bias-free `M=1–8` decode/verify GEMV (`M=1` tuned grid) | `hy4_sym4_moe: true` |
+| 4 | `swa_nax` | M5 NAX sliding-window attention kernel (split-operand `k_pe` + 2D `kv_b`, replaces `block_mask_attention`) | Auto on M5/NAX |
+| 5 | `engram_ssd` I/O | `EngramPrefetch` SSD read pipelining, `mx.async_eval(streams)` overlap, and cross-chunk `submit_carry` | Auto (Engram SSD) |
+| 6 | `dfly_sparse` | In-place NAX DFly target KV attention (incl. short context `<= 2048` and INT8 MLA backing buffer specialization) | Auto on M5/NAX |
+| 7 | `fp32_head` | Raise `fp32_head` GEMV row limit from `6` to `8` for DFly2.1 | Always on |
+| 8 | `logits_to_keep` | Slice `hidden` before final FP32 `lm_head` projection (avoids projecting full `4096`-row chunk) | Always on |
+| 9 | `M=1` `LayerStack` | Enable compiled `LayerStack` for single-token `M=1` BF16 decode | Always on |
+| 10 | `grammar` | Wrap grammar-constrained Hy4 output in `<think:opensource>` tags | Always on |
+| 11 | `dsa_decode_scores` | Add 16-head `dsa_decode_scores` native Metal kernel for `CompressedIndexer` (requires kernel rebuild) | Auto (native build) |
+| 12 | `CompressedIndexer` | Fold causal mask and chunk top-k in NAX prefill (removes ~`275 MiB/chunk` allocator growth at `81K–114K`) | Auto on M5/NAX |
+| 13 | `CompressedIndexCache` | Store closed 4-token groups contiguously with rolling raw tail, geometric growth, and per-member `@pm` SSD boundary caching | Always on (`hy4-flash-ranges-3`) |
+| 14 | `MLALatentInt8Cache` | Opt-in per-token symmetric INT8 MLA latent KV with fused RMSNorm+INT8 quant, zero-copy geometric buffers, and in-place NAX prefill/verify | `hy4_mla_latent_scheme: "int8"` |
+| 15 | `w4a8` MoE prefill | Opt-in fused SWAR-`v8` `W4A8 g128/g64` NAX prefill for `sym4` MoE | `hy4_w4a8_prefill: true` |
+| 16 | `fp8_w8a8` prefill | Opt-in `W8A8 INT8` NAX GEMM for `128×128` block-FP8 prefill (`M >= 128`) with fused `o_proj` gate + `sigmoid` | `hy4_fp8_w8a8_prefill: true` |
+| 17 | `ConfidenceCut` | Load DFly2.1 `confidence_head` and add opt-in cumulative-probability draft clipping | `hy4_confidence_cut_threshold: 0.65` |
+| 18 | `hy4_*` settings | Wire all 8 `hy4_*` keys in `ModelSettings`, `engine_pool`, `model_profiles`, and Admin API (`ModelSettingsRequest` validation & `hy_v4_flash` gating) | Per-model settings |
+| 19 | Hardening | Dynamic `M`/`R_TOTAL` buffers (no per-tail-length Metal recompilation), per-model flag isolation (`ContextVar` + module attrs), `mx.contiguous` guards, atomic `mtp_partial_rollback()` (`can_trim`), `from_state()` offset fix | Always on |
+
+> Upstream `main` (`8d0ed701`) already includes `#7175` (A8 guard) and `#7177` (short verify row limit `8`). Rebuilding native kernels is required to include the 16-head `dsa_decode_scores` shader.
+
+---
+
+## E2E Benchmarks: `main` (`8d0ed701`) vs `hy4.1-flash`
+
+Measured on **MacBook Pro M5 Max 40c, 128 GiB**, macOS `27.3.1`, MLX `0.33.0`, `Hy4.1-flash-INT4` (`hy4_engram_ssd_offload: true`, `max_context_window: 262144`, `max_tokens: 131072`). Isolated `OMLX_BASE_PATH` per arm on `127.0.0.1:18197` with **byte-identical prompts**, `temperature: 0.0`, `enable_thinking: false` (except `json_object`), 0 server errors.
+
+### 1. Prefill (HTTP SSE E2E + standalone `124K`)
+
+| Workload | `main` (`8d0ed701`) | `lossless` | vs `main` | `full_turbo` | vs `main` |
+|---|---:|---:|---:|---:|---:|
+| Server `4K` (`pt=4,017`) | `2.92s` (`1,375.7 tok/s`) | `2.49s` (`1,613.3 tok/s`) | **`1.17×`** | **`1.97s` (`2,039.1 tok/s`)** | **`1.48×`** |
+| Server `16K` (`pt=16,016`) | `13.50s` (`1,186.4 tok/s`) | `10.73s` (`1,492.6 tok/s`) | **`1.26×`** | **`8.18s` (`1,957.9 tok/s`)** | **`1.65×`** |
+| Server `34K` (`pt=34,018`) | `26.62s` (`1,277.9 tok/s`) | `22.82s` (`1,490.7 tok/s`) | **`1.17×`** | **`17.31s` (`1,965.2 tok/s`)** | **`1.54×`** |
+| Server `119K` (`pt=109,917`) | `91.56s` (`1,200.5 tok/s`) | `74.10s` (`1,483.4 tok/s`) | **`1.24×`** | **`55.38s` (`1,984.8 tok/s`)** | **`1.65×`** |
+| Standalone `124K` total (`126,976` tok)¹ | `178.85s` (`709.9 tok/s`) | `131.00s` (`969.3 tok/s`) | `1.37×` | **`82.96s` (`1,530.6 tok/s`)** | **`2.16×`** |
+| Standalone `124K` steady (`32K→124K`)¹ | `1,056.1 tok/s` | `1,285.2 tok/s` | **`1.22×`** | **`1,685.3 tok/s`** | **`1.60×`** |
+
+¹ Separate processes on the same repeated-code `126,976`-token corpus with `mx.clear_cache()` every chunk. `main` ran `chunk=2048` (`lossless`/`full_turbo` ran `chunk=4096`). Earlier chunks (`0–32K`) reflect progressive cold-SSD Engram page-cache warmup across runs (`main` `0→8K` `66.1s`, `lossless` `0→16K` `44.1s`, `full_turbo` `0→16K` `18.2s`), so steady-state `32K→124K` and HTTP SSE `p4k–p119k` are the fairest throughput comparisons.
+
+### 2. Decode (HTTP SSE E2E + standalone `M=1`)
+
+| Workload | `main` (`8d0ed701`) | `lossless` | vs `main` | `full_turbo` | vs `main` |
+|---|---:|---:|---:|---:|---:|
+| Warm 5-prompt mean (DFly2.1 ON, `max_tokens=512`)² | `45.29 tok/s` | `53.08 tok/s` | **`+17.2%`** | **`57.15 tok/s`** | **`+26.2%`** |
+| — `write_code` (`4K`) | `43.42 tok/s` | `50.86 tok/s` | `+17.1%` | **`51.38 tok/s`** | `+18.3%` |
+| — `review_code` (`4K`) | `43.95 tok/s` | `49.66 tok/s` | `+13.0%` | **`50.62 tok/s`** | `+15.2%` |
+| — `explain_arch` (`4K`, KO prose) | `42.22 tok/s` | `51.48 tok/s` | `+21.9%` | **`55.06 tok/s`** | `+30.4%` |
+| — `json_struct` (`4K`) | `51.80 tok/s` | `65.09 tok/s` | `+25.7%` | **`74.34 tok/s`** | `+43.5%` |
+| — `sql_debug` (`160`) | `45.08 tok/s` | `48.30 tok/s` | `+7.1%` | **`54.34 tok/s`** | `+20.5%` |
+| Server `4K` / `16K` / `34K` (DFly2.1 ON) | `40.98 / 46.23 / 45.31` | `50.84 / 55.58 / 55.22` | `1.20–1.24×` | **`60.79 / 67.86 / 67.81`** | **`1.47–1.50×`** |
+| Server `119K` (`pt=109,917`, `ct=128`³) | `48.47 tok/s` | **`70.27 tok/s`** | **`1.45×`** | `67.82 tok/s` | **`1.40×`** |
+| Standalone `M=1` `4K` (MTP OFF) | `44.04 ms` (`22.71 tok/s`) | **`33.36 ms` (`29.98 tok/s`)** | **`1.32×`** | `33.56 ms` (`29.80 tok/s`) | **`1.31×`** |
+| Standalone `M=1` `124K` (MTP OFF) | `47.69 ms` (`20.97 tok/s`) | **`35.25 ms` (`28.37 tok/s`)** | **`1.35×`** | `35.47 ms` (`28.19 tok/s`) | **`1.34×`** |
+
+² Mean of 2 measured runs after warmup per prompt (`max_tokens=512`).
+³ `lossless` stopped at `ct=123` (natural EOS); `main` and `full_turbo` hit `ct=128`. All three recovered the needle (`CYAN-PUBLIC-9831`).
+
+### 3. Memory & Model Load
+
+| Metric | `main` (`8d0ed701`) | `lossless` | `full_turbo` | Delta (`full_turbo` vs `main`) |
+|---|---:|---:|---:|---:|
+| Standalone load time | `14.89s` | **`7.19s`** | `7.21s` | **`2.07×` faster** |
+| Standalone active weights (post-load) | `88.95 GiB` | **`82.24 GiB`** | **`82.24 GiB`** | **`-6.71 GiB` (`-7.5%`)** |
+| Standalone load peak (MLX) | `92.32 GiB` | **`83.09 GiB`** | **`83.09 GiB`** | **`-9.23 GiB`** |
+| Standalone `124K` live KV + indexer | `2.48 GiB` | `1.91 GiB` | **`1.21 GiB`** | **`-1.27 GiB` (`-51.2%`)** |
+| Standalone `124K` peak GPU / max pool | `92.53 / 15.46 GiB` | `85.93 / 8.33 GiB` | **`85.19 / 7.77 GiB`** | **`-7.34 / -7.69 GiB`** |
+| Standalone `124K` compressor | `4.74 GiB` | `4.65 GiB` | **`1.01 GiB`** | **`-3.73 GiB`** |
+| Server load `actual` (reported GB) | `102.28 GB` | **`86.13 GB`** | `86.22 GB` | **`-16.06 GB`** |
+| Server peak `wired` (full E2E suite) | `106.27 GiB` | `89.82 GiB` | **`89.16 GiB`** | **`-17.11 GiB`** |
+| Server peak `compressor` / min avail | `1.56 / 18.30 GiB` | `0.91 / 33.31 GiB` | **`0.78 / 33.88 GiB`** | **`-0.78 / +15.58 GiB`** |
+| Server `RSS` at `119K` | `45.90 GiB` | `57.88 GiB` | `58.24 GiB` | `+12.34 GiB`⁴ |
+| `1Mi` total GPU budget *(estimated)* | `108.48 GiB` *(>107.52 cap)* | `96.52 GiB` | **`90.55 GiB`** | **`-17.93 GiB`** |
+
+⁴ `RSS` is reported directly from `ps` (`vm_stat` shows total system `wired` actually dropped **`-17.11 GiB`**, `106.27 → 89.16 GiB`, and available headroom increased **`+15.58 GiB`**).
+
+### 4. Concurrent Requests, Interleaving & Prefix Caching (`omlx serve`)
+
+| Test (unique passcodes per request) | `main` (`8d0ed701`) | `lossless` | `full_turbo` | Note |
+|---|---:|---:|---:|---|
+| `batch=2` long (`4.1K + 5.9K`) | `15.02s` (`17.04` wall ct/s, `2/2`) | `13.39s` (`19.12`, `2/2`) | **`10.50s` (`24.38`, `2/2`)** | **`1.43×`** wall, bleed `0` |
+| `batch=4` long (`2.5K–5.5K`)⁵ | `24.03s` (`14.48`, `sum=75.26`, `3/4`) | `21.74s` (`16.28`, `sum=93.37`, `3/4`) | **`16.29s` (`17.31`, `sum=57.80`, `3/4`)** | **`1.48×`** wall, bleed `0` |
+| `batch=8` long (`2.4K–3.1K`)⁵ | `41.94s` (`20.84`, `sum=68.61`, `5/8`) | `37.59s` (`23.23`, `sum=76.34`, `5/8`) | **`30.26s` (`27.80`, `sum=69.67`, `5/8`)** | **`1.39×`** wall, bleed `0` |
+| Interleave (`36K` prefill + active `4K`) | `a36k=29.50s`, gap `0.69s` (`b4k=False`) | `a36k=34.76s`, gap `0.74s` (`b4k=False`) | **`a36k=26.49s`**, gap `0.74s` (`b4k=True`) | Bleed `False` across all |
+| Concurrent `2×24K` cold prefills | `34.59s` (`2/2`) | `31.62s` (`2/2`) | **`23.52s` (`2/2`)** | **`1.47×`** wall, bleed `False` |
+| Partial RAM prefix (`26K → 16K + 17K`) | `5.56s` (`cached=16,384`, OK) | `5.11s` (`cached=16,384`, OK) | **`3.83s` (`cached=16,384`, OK)** | **`1.45×`** cont TTFT |
+| SSD prefix restart restore (`25,544` tok) | `0.27s` (`cached=25,538`, OK) | `0.31s` (`cached=25,538`, OK) | `0.29s` (`cached=25,538`, OK) | Restart-safe (`@pm`) |
+| `json_object` (think ON) / `tool_call` / `vision` | OK / OK / OK (`Blue`) | OK / OK / OK (`Blue`) | OK / OK / OK (`Blue`) | All 3 arms pass |
+
+⁵ `ok` counts (`2/2`, `3/4`, `5/8`) are identical across `main`, `lossless`, and `full_turbo` (misses come from `max_tokens=128` truncation/prompt echo, not cross-request bleed). In `b4_long`, `full_turbo` finished fastest wall-clock (`16.29s`, `17.31` completed tok/s), while `sum_gen_tps` (sum of per-request decode rates) was lower (`57.80`) than `main` (`75.26`) / `lossless` (`93.37`).
+
+### 5. Quality, Tests & Dynamic-Shape Verification
+
+- **Unit & regression suite (`hy41-public` @ `8d0ed701`)**: `2,268 passed, 16 skipped, 0 failed` (covering `hy*`, `admin_model_settings`, `model_settings*`, `cache_type_handlers`, `paged_ssd_cache`, `prefix_cache*`, `grammar*`, `dspark*`, `deepseek_v41*`; requires `zstandard>=0.23.0` from upstream `#7305`).
+- **Fixed `16K` real-code KLD (64 positions vs `lossless`, prior run)**:
+  - `turbo` (`w4a8` + `int8kv`): `mean=0.008159`, `median=0.000083`, `max=0.197498`, `top1=64/64`
+  - `full_turbo` (`fp8_w8a8` fused `sigmoid` + `w4a8` + `int8kv`): `mean=0.014391`, `median=0.000130`, `max=0.325480`, `top1=63/64`
+- **Dynamic-shape Metal recompilation fix** (M5 Max microbench, unseen `M = 137, 251, 513, 1029`):
+  - `w8a8` linear: `229.69–239.25 ms` → **`0.86–2.44 ms`** (`M=4096` steady `1.596 → 1.577 ms`)
+  - `w4a8` MoE layer: `457.08–470.15 ms` → **`2.04–6.88 ms`** (`M=1029` steady `1.502 → 1.468 ms`)
+
+## Mode Settings (`model_settings.json`)
+
+```json
+{
+  "Hy4.1-flash-INT4": {
+    "hy4_engram_ssd_offload": true,
+    "hy4_block_fp8_native": true,
+    "hy4_sym4_moe": true,
+    "hy4_w4a8_prefill": true,
+    "hy4_fp8_w8a8_prefill": true,
+    "hy4_mla_latent_scheme": "int8",
+    "hy4_dfly_fp8_lm_head": false,
+    "hy4_confidence_cut_threshold": 0.65,
+    "mtp_enabled": true,
+    "mtp_adaptive_max_depth": 7,
+    "max_context_window": 262144,
+    "max_tokens": 131072
+  }
+}
+```
+
+For **`lossless`**, set `hy4_w4a8_prefill: false`, `hy4_fp8_w8a8_prefill: false`, `hy4_mla_latent_scheme: null`, `hy4_confidence_cut_threshold: null`, and `mtp_adaptive_max_depth: 3`.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
