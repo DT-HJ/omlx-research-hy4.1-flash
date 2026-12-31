@@ -23,7 +23,7 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import exact, indexing, moe_sym4, swa_nax, verify_dispatch
+from . import block_fp8, exact, indexing, moe_sym4, swa_nax, verify_dispatch, w8a8
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -633,11 +633,12 @@ class Attention(nn.Module):
             return cache, None
         return cache[0], (cache[1] if len(cache.caches) > 1 else None)
 
-    def _project_inputs(self, x):
+    def _project_inputs(self, x, *, apply_sigmoid: bool = True):
         b, length, _ = x.shape
-        gate = mx.sigmoid(exact.linear(self.linear_gate, x)).reshape(
-            b, length, self.num_heads, self.v_head_dim
-        )
+        gate = exact.linear(self.linear_gate, x)
+        if apply_sigmoid:
+            gate = mx.sigmoid(gate)
+        gate = gate.reshape(b, length, self.num_heads, self.v_head_dim)
         qr = self.q_a_layernorm(exact.linear(self.q_a_proj, x))
         q = exact.linear(self.q_b_proj, qr)
         q = q.reshape(b, length, self.num_heads, -1).swapaxes(1, 2)
@@ -688,10 +689,28 @@ class Attention(nn.Module):
         return_values=False,
     ):
         b, length = x.shape[:2]
-        kv_cache, topk, gate, q_nope, q_pe, latent, k_pe, sinks = self._prepare_cache(
-            x, self._project_inputs(x), mask, cache, prev_topk, positions
+        is_exact = exact.block(x)
+        defer_gate_sigmoid = (
+            not is_exact
+            and not return_values
+            and mx.default_device() == mx.gpu
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and isinstance(self.o_proj, block_fp8.BlockFP8Linear)
+            and self.o_proj.w8a8_active()
+            and b * length >= self.o_proj.a8_min_tokens
+            and self.v_head_dim % 128 == 0
+            and self.o_proj.weight.shape[0] % 128 == 0
+            and self.o_proj.weight.shape[1] == self.num_heads * self.v_head_dim
         )
-        if exact.block(x):
+        kv_cache, topk, gate, q_nope, q_pe, latent, k_pe, sinks = self._prepare_cache(
+            x,
+            self._project_inputs(x, apply_sigmoid=not defer_gate_sigmoid),
+            mask,
+            cache,
+            prev_topk,
+            positions,
+        )
+        if is_exact:
             out = self._exact_rows(
                 q_nope, q_pe, latent, k_pe, topk, mask, kv_cache, sinks
             )
@@ -722,10 +741,26 @@ class Attention(nn.Module):
             )
         if return_values:
             return (out, gate), topk
-        return self._project_output(out, gate), topk
+        return self._project_output(out, gate, apply_sigmoid=defer_gate_sigmoid), topk
 
-    def _project_output(self, values, gate):
+    def _project_output(self, values, gate, *, apply_sigmoid: bool = False):
         b, length = gate.shape[:2]
+        if isinstance(self.o_proj, block_fp8.BlockFP8Linear):
+            fused = w8a8.linear_fp8_gated_w8a8(
+                values,
+                gate,
+                self.o_proj.weight,
+                self.o_proj.weight_scale,
+                apply_sigmoid=apply_sigmoid,
+                enabled=self.o_proj.use_w8a8,
+                min_tokens=self.o_proj.a8_min_tokens,
+            )
+            if fused is not None:
+                if "post_proj_norm" in self:
+                    fused = self.post_proj_norm(fused)
+                return fused
+        if apply_sigmoid:
+            gate = mx.sigmoid(gate)
         out = values.swapaxes(1, 2) * gate
         out = self.o_proj(out.reshape(b, length, -1))
         if "post_proj_norm" in self:

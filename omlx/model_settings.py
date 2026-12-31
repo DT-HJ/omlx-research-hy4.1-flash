@@ -304,6 +304,7 @@ _A8_EXACT_MODEL_TYPES = (
     "minimax_m3_vl",
     "muse_glimmer",
     "mistral_large5",
+    "hy_v4_flash",
 )
 
 

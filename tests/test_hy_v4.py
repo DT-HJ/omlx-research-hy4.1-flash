@@ -1750,6 +1750,20 @@ def test_refine_slots_releases_engram_embedding_before_writer():
     assert seen_sizes == [0]
 
 
+# ---------------------------------------------------------------------------
+# BlockFP8, W8A8 NAX, Packed CompressedIndexer, Affine8 MLA, DFly confidence,
+# and Engram prefetch / scoped load-hook tests
+# ---------------------------------------------------------------------------
+
+
+def _hy4_cos(a: mx.array, b: mx.array) -> float:
+    af = a.astype(mx.float32).reshape(-1)
+    bf = b.astype(mx.float32).reshape(-1)
+    return (
+        mx.sum(af * bf) / (mx.sqrt(mx.sum(af * af)) * mx.sqrt(mx.sum(bf * bf)) + 1e-12)
+    ).item()
+
+
 def _hy4_flash_small_cfg():
     return {
         "model_type": "hy_v4_flash",
@@ -1902,6 +1916,117 @@ def test_block_fp8_sanitize_replaces_backbone_and_dfly_and_head():
     assert san["language_model.model.layers.1.self_attn.linear_gate.weight"].dtype == mx.uint8
     assert san["language_model.dfly.layers.0.mlp.gate_proj.weight"].dtype == mx.uint8
     model.load_weights(list(san.items()), strict=False)
+
+
+@pytest.mark.parametrize(("m", "n", "k"), [(128, 256, 512), (257, 512, 1024), (512, 512, 1024)])
+def test_w8a8_block_fp8_parity(m: int, n: int, k: int):
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.hy_v4 import w8a8
+    from omlx.patches.hy_v4.model import dequantize_block_fp8
+
+    if mx.default_device() != mx.gpu or not is_nax_available():
+        pytest.skip("M5 NAX GPU required")
+    mx.random.seed(17)
+    raw = mx.random.randint(0, 120, (n, k), dtype=mx.uint8) + mx.random.randint(
+        0, 2, (n, k), dtype=mx.uint8
+    ) * mx.array(128, dtype=mx.uint8)
+    sc = mx.random.uniform(0.001, 0.02, (n // 128, k // 128), dtype=mx.bfloat16)
+    x = (mx.random.normal((m, k)) * 0.25).astype(mx.bfloat16)
+    ref = x @ dequantize_block_fp8(raw, sc).T
+
+    got = w8a8.linear_fp8_w8a8(x, raw, sc, enabled=True)
+    assert got is not None
+    mx.eval(ref, got)
+    assert got.shape == (m, n)
+    assert got.dtype == mx.bfloat16
+    assert _hy4_cos(ref, got) > 0.9998
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+def test_w8a8_fused_gated_o_proj_parity(batch: int):
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.hy_v4 import block_fp8, w8a8
+    from omlx.patches.hy_v4.model import dequantize_block_fp8
+
+    if mx.default_device() != mx.gpu or not is_nax_available():
+        pytest.skip("M5 NAX GPU required")
+    h, m, d, n = 4, 64 if batch > 1 else 192, 256, 256
+    k = h * d
+    mx.random.seed(23 + batch)
+    raw = mx.random.randint(0, 120, (n, k), dtype=mx.uint8) + mx.random.randint(
+        0, 2, (n, k), dtype=mx.uint8
+    ) * mx.array(128, dtype=mx.uint8)
+    sc = mx.random.uniform(0.001, 0.02, (n // 128, k // 128), dtype=mx.bfloat16)
+    values = (mx.random.normal((batch, h, m, d)) * 0.25).astype(mx.bfloat16)
+    gate = mx.sigmoid(mx.random.normal((batch, m, h, d)).astype(mx.bfloat16))
+    ref = (values.swapaxes(1, 2) * gate).reshape(batch, m, k) @ dequantize_block_fp8(
+        raw, sc
+    ).T
+
+    got = w8a8.linear_fp8_gated_w8a8(values, gate, raw, sc, enabled=True)
+    assert got is not None
+    mx.eval(ref, got)
+    assert got.shape == (batch, m, n)
+    assert _hy4_cos(ref, got) > 0.9998
+    raw_gate = (mx.random.normal((batch, m, h, d)) * 2.0).astype(mx.bfloat16)
+    sig_ref = (values.swapaxes(1, 2) * mx.sigmoid(raw_gate)).reshape(
+        batch, m, k
+    ) @ dequantize_block_fp8(raw, sc).T
+    got_sig = w8a8.linear_fp8_gated_w8a8(
+        values, raw_gate, raw, sc, apply_sigmoid=True, enabled=True
+    )
+    assert got_sig is not None
+    mx.eval(sig_ref, got_sig)
+    assert _hy4_cos(sig_ref, got_sig) > 0.9998
+    lin = block_fp8.BlockFP8Linear(n, k)
+    lin.weight, lin.weight_scale, lin.use_w8a8 = raw, sc, True
+    lin._a8_call = w8a8.linear_fp8_w8a8
+    got2 = lin((values.swapaxes(1, 2) * gate).reshape(batch, m, k))
+    mx.eval(got2)
+    assert _hy4_cos(ref, got2) > 0.9998
+
+
+def test_w8a8_per_instance_isolation_and_noncontiguous_gated():
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.hy_v4 import block_fp8, w8a8
+    from omlx.patches.hy_v4.model import dequantize_block_fp8
+
+    if mx.default_device() != mx.gpu or not is_nax_available():
+        pytest.skip("M5 NAX GPU required")
+    h, m, d, n = 4, 137, 256, 256
+    k = h * d
+    mx.random.seed(41)
+    raw = mx.random.randint(0, 120, (n, k), dtype=mx.uint8) + mx.random.randint(
+        0, 2, (n, k), dtype=mx.uint8
+    ) * mx.array(128, dtype=mx.uint8)
+    sc = mx.random.uniform(0.001, 0.02, (n // 128, k // 128), dtype=mx.bfloat16)
+    lin_on = block_fp8.BlockFP8Linear(n, k)
+    lin_on.weight, lin_on.weight_scale, lin_on.use_w8a8 = raw, sc, True
+    lin_on._a8_call = w8a8.linear_fp8_w8a8
+    lin_off = block_fp8.BlockFP8Linear(n, k)
+    lin_off.weight, lin_off.weight_scale, lin_off.use_w8a8 = raw, sc, False
+
+    x = (mx.random.normal((m, k)) * 0.25).astype(mx.bfloat16)
+    ref_bf16 = x @ dequantize_block_fp8(raw, sc).T
+    assert lin_on.w8a8_active() is True
+    assert lin_off.w8a8_active() is False
+    y_on = lin_on(x)
+    y_off = lin_off(x)
+    mx.eval(ref_bf16, y_on, y_off)
+    assert _hy4_cos(ref_bf16, y_on) > 0.9998
+    assert mx.array_equal(ref_bf16, y_off).item()
+
+    v_src = (mx.random.normal((1, m, h, d)) * 0.25).astype(mx.bfloat16)
+    g_src = (mx.random.normal((1, h, m, d)) * 0.5).astype(mx.bfloat16)
+    values = v_src.swapaxes(1, 2)
+    gate = g_src.swapaxes(1, 2)
+    ref_g = (values.swapaxes(1, 2) * gate).reshape(1, m, k) @ dequantize_block_fp8(
+        raw, sc
+    ).T
+    got_g = w8a8.linear_fp8_gated_w8a8(values, gate, raw, sc, enabled=True)
+    assert got_g is not None
+    mx.eval(ref_g, got_g)
+    assert _hy4_cos(ref_g, got_g) > 0.9998
 
 
 def test_packed_indexer_matches_uncached_full_forward_and_trim():
@@ -2112,10 +2237,11 @@ def test_packed_indexer_cachelist_blocks_are_fully_sliceable_in_prefix_cache(tmp
 def test_engram_prefetch_scope_and_load_hooks():
     from types import SimpleNamespace
 
+    import mlx.nn as nn
     import mlx_vlm.utils as vlm_utils
 
     from omlx.patches.deepseek_v41.storage import ADVISE_MAX_ROWS, DiskEngramEmbedding
-    from omlx.patches.hy_v4 import engram_ssd, verify_dispatch
+    from omlx.patches.hy_v4 import block_fp8, engram_ssd, moe_sym4, verify_dispatch
     from omlx.patches.hy_v4.config import TextConfig as HyV4TextConfig
     from omlx.patches.hy_v4.flash import Engram, engram_prefetch_scope
 
@@ -2224,6 +2350,34 @@ def test_engram_prefetch_scope_and_load_hooks():
     assert vlm_utils.load_model_weights is orig_load_weights
 
     from unittest.mock import patch
+    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+    from omlx.patches.hy_v4 import a8 as hy4_a8
+
+    class _Holder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = block_fp8.BlockFP8Linear(128, 512)
+            self.sw = moe_sym4.SymmetricInt4SwitchLinear(512, 512, 2)
+
+    holder_no_nax = _Holder()
+    with patch("omlx.custom_kernels.quant_matmul.fast.oq_a8_available", return_value=False):
+        assert hy4_a8.tag(holder_no_nax, 64) == 0
+    assert holder_no_nax.lin.use_w8a8 is False
+    assert holder_no_nax.sw.use_w4a8 is False
+    assert "a8-prefill-1" not in (numerics_revision_for_model(holder_no_nax) or "")
+
+    holder_oq = nn.Linear(128, 128, bias=False)
+    with (
+        patch("omlx.custom_kernels.quant_matmul.fast.oq_a8_available", return_value=True),
+        patch("omlx.patches.hy_v4.a8.is_nax_available", return_value=True),
+        patch("omlx.patches.hy_v4.w8a8.available", return_value=True),
+    ):
+        assert hy4_a8.tag(holder_oq, 64) == 0
+        holder_on = _Holder()
+        assert hy4_a8.tag(holder_on, 64) == 1
+        assert holder_on.lin.use_w8a8 is True and holder_on.lin.a8_min_tokens == 64
+        assert "a8-prefill-1" in (numerics_revision_for_model(holder_on) or "")
+
     seen = []
 
     def _fake_load(target, **kwargs):

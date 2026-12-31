@@ -21,6 +21,7 @@ for (const config_model_type of [
     'qwen3_5', 'qwen3_5_moe', 'qwen3_6', 'qwen3_8', 'Qwen3-8',
     'qwen4_exp', 'Qwen4-Exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl',
     'muse_glimmer', 'Muse-Glimmer', 'mistral_large5', 'Mistral-Large5',
+    'hy_v4_flash', 'Hy-V4-Flash',
 ]) {
     assert.equal(state.isA8PrefillModel({config_model_type}), true);
 }

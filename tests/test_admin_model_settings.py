@@ -754,6 +754,8 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("muse_spark", False),
         ("mistral_large5", True),
         ("Mistral-Large5", True),
+        ("hy_v4_flash", True),
+        ("Hy-V4-Flash", True),
         ("mistral", False),
         ("llama", False),
         (None, False),

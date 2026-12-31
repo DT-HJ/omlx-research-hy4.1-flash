@@ -71,6 +71,7 @@ from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
+from ..patches.hy_v4 import a8 as hy4_a8
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
@@ -3120,6 +3121,13 @@ class VLMBatchedEngine(BaseEngine):
             )
             if tagged:
                 logger.info("Mistral Large 5 A8 prefill on %d modules", tagged)
+        elif a8_on and self.model_type == "hy_v4_flash" and (
+            tagged := hy4_a8.tag(
+                self._vlm_model,
+                int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),
+            )
+        ):
+            logger.info("Hy4.1 Flash A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type != "deepseek_v41":
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
