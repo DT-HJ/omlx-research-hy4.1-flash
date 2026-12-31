@@ -99,6 +99,7 @@ class SymmetricInt4SwitchLinear(nn.Module):
         self.group_size = _GROUP_SIZE
         self.bits = 4
         self.mode = "sym4"
+        self.use_w4a8: bool | None = None
         self.freeze()
 
     @property
@@ -427,6 +428,7 @@ def routed_experts_sym4(switch, routed: mx.array, indices: mx.array, scores: mx.
 # ---------------------------------------------------------------------------
 
 _STAGE_A_SRC = r"""
+    const size_t t_rows = size_t(params[0]);
     const uint row = threadgroup_position_in_grid.x;
     const uint n_tg = threads_per_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -443,7 +445,7 @@ _STAGE_A_SRC = r"""
         const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
         const float inv_s = amax > 0.0f ? 127.0f / amax : 0.0f;
         if (lane == 0) {
-            sa[size_t(g) * T_ROWS + row] = static_cast<bfloat>(s);
+            sa[size_t(g) * t_rows + row] = static_cast<bfloat>(s);
         }
         char4 me;
         me.x = static_cast<int8_t>(metal::clamp(metal::rint(f[0] * inv_s), -127.0f, 127.0f));
@@ -481,6 +483,8 @@ _W4A8_GU_SRC = r"""
     constexpr int K_GROUPS = K / kG;
     constexpr int words_per_g = kG / 8;
     constexpr int w_row = K / 8;
+    const size_t n_tok = size_t(shape_params[0]);
+    const size_t r_total = size_t(shape_params[1]);
 
     const int tile_idx = int(threadgroup_position_in_grid.x);
     const int col_tile = int(threadgroup_position_in_grid.y);
@@ -616,7 +620,7 @@ _W4A8_GU_SRC = r"""
             for (int i = 0; i < TM; ++i)
                 STEEL_PRAGMA_UNROLL
                 for (int r = 0; r < 2; ++r)
-                    s_g[i][r] = float(sa[size_t(g) * size_t(n_tok) + size_t(mt_row[i][r])]);
+                    s_g[i][r] = float(sa[size_t(g) * n_tok + size_t(mt_row[i][r])]);
             STEEL_PRAGMA_UNROLL
             for (int e = 0; e < kDest; ++e) {
                 const int r = (e & 7) >> 2;
@@ -667,7 +671,7 @@ _W4A8_GU_SRC = r"""
                 const float inv_s = amax > 0.0f ? 127.0f / amax : 0.0f;
                 const int m = row_start + ms;
                 if (sg_n == 0 && cx == 0) {
-                    sa_h[size_t(col_tile) * size_t(R_TOTAL) + size_t(m)] = static_cast<bfloat>(s_out);
+                    sa_h[size_t(col_tile) * r_total + size_t(m)] = static_cast<bfloat>(s_out);
                 }
                 char4 me;
                 me.x = static_cast<int8_t>(metal::clamp(metal::rint(h_val[i][r * 4 + 0] * inv_s), -127.0f, 127.0f));
@@ -693,6 +697,7 @@ _W4A8_DN_SRC = r"""
     constexpr int K_GROUPS = N / kG;
     constexpr int words_per_g = kG / 8;
     constexpr int w_row = N / 8;
+    const size_t r_total = size_t(shape_params[0]);
 
     const int tile_idx = int(threadgroup_position_in_grid.x);
     const int col_tile = int(threadgroup_position_in_grid.y);
@@ -821,7 +826,7 @@ _W4A8_DN_SRC = r"""
             for (int i = 0; i < TM; ++i)
                 STEEL_PRAGMA_UNROLL
                 for (int r = 0; r < 2; ++r)
-                    s_h[i][r] = float(sa_h[size_t(g64) * size_t(R_TOTAL) + size_t(m_row[i][r])]);
+                    s_h[i][r] = float(sa_h[size_t(g64) * r_total + size_t(m_row[i][r])]);
             STEEL_PRAGMA_UNROLL
             for (int e = 0; e < kDest; ++e) {
                 const int r = (e & 7) >> 2;
@@ -871,7 +876,7 @@ def _get_w4a8_kernels():
         try:
             k_sa = mx.fast.metal_kernel(
                 name="hy4_sym4_w4a8_stage_a",
-                input_names=["x"],
+                input_names=["x", "params"],
                 output_names=["qa", "sa"],
                 source=_STAGE_A_SRC,
             )
@@ -888,6 +893,7 @@ def _get_w4a8_kernels():
                     "tiles",
                     "tile_count",
                     "limit",
+                    "shape_params",
                 ],
                 output_names=["hq", "sa_h"],
                 header=header,
@@ -895,7 +901,7 @@ def _get_w4a8_kernels():
             )
             k_dn = mx.fast.metal_kernel(
                 name="hy4_sym4_w4a8_dn_g64",
-                input_names=["hq", "sa_h", "dw", "ds", "tiles", "tile_count"],
+                input_names=["hq", "sa_h", "dw", "ds", "tiles", "tile_count", "shape_params"],
                 output_names=["out"],
                 header=header,
                 source=_W4A8_DN_SRC,
@@ -966,8 +972,9 @@ def prefill_experts_sym4(
     # zero persistent biases and exact bitwise parity with stock QuantizedSwitchLinear.
     k_groups = k // _GROUP_SIZE
     n_groups = n // _GROUP_SIZE
+    w4a8_flag = _w4a8_enabled if gate.use_w4a8 is None else bool(gate.use_w4a8)
     use_w4a8 = (
-        _w4a8_enabled
+        w4a8_flag
         and limit is not None
         and math.isfinite(limit)
         and e <= _MAX_EXPERTS
@@ -1000,9 +1007,12 @@ def prefill_experts_sym4(
             )
             n_sg_a = min(k_groups, 12)
             tg_a = n_sg_a * 32
+            sa_params = mx.array([m], dtype=mx.int32)
+            gu_params = mx.array([m, r_total], dtype=mx.int32)
+            dn_params = mx.array([r_total], dtype=mx.int32)
             qa, sa = k_sa(
-                inputs=[routed],
-                template=[("T", routed.dtype), ("K", k), ("KG", k_groups), ("T_ROWS", m)],
+                inputs=[mx.contiguous(routed), sa_params],
+                template=[("T", routed.dtype), ("K", k), ("KG", k_groups)],
                 grid=(m * tg_a, 1, 1),
                 threadgroup=(tg_a, 1, 1),
                 output_shapes=[(m, k), (k_groups, m)],
@@ -1021,14 +1031,13 @@ def prefill_experts_sym4(
                     tiles,
                     tile_count,
                     lim_arr,
+                    gu_params,
                 ],
                 template=[
                     ("T", routed.dtype),
                     ("WM", wm),
                     ("K", k),
                     ("N", n),
-                    ("n_tok", m),
-                    ("R_TOTAL", r_total),
                 ],
                 grid=(max_tiles * (wm * 128), n // 64, 1),
                 threadgroup=(wm * 128, 1, 1),
@@ -1036,13 +1045,12 @@ def prefill_experts_sym4(
                 output_dtypes=[mx.int8, mx.bfloat16],
             )
             values = k_dn(
-                inputs=[hq, sa_h, down["weight"], down["scales"], tiles, tile_count],
+                inputs=[hq, sa_h, down["weight"], down["scales"], tiles, tile_count, dn_params],
                 template=[
                     ("T", routed.dtype),
                     ("WM", wm),
                     ("K", k),
                     ("N", n),
-                    ("R_TOTAL", r_total),
                 ],
                 grid=(max_tiles * (wm * 64), k // 64, 1),
                 threadgroup=(wm * 64, 1, 1),

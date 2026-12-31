@@ -129,3 +129,46 @@ def test_engram_prefetch_scope_releases_carry_once():
     ):
         pass
     assert released == [1]
+
+
+def test_engram_load_options_are_scoped_to_contextvar():
+    import mlx.nn as nn
+
+    from omlx.patches.hy_v4 import block_fp8, engram_ssd, moe_sym4
+
+    prev_fp8 = block_fp8.enabled()
+    prev_head = block_fp8.use_dfly_lm_head()
+    prev_sym4 = moe_sym4.enabled()
+    try:
+        block_fp8.configure_block_fp8(True)
+        block_fp8.configure_dfly_fp8_lm_head(False)
+        moe_sym4.configure_sym4_moe(True)
+        state = engram_ssd._Load(
+            plan=None,
+            block_fp8_native=False,
+            dfly_fp8_lm_head=True,
+            sym4_moe=False,
+        )
+        tok = engram_ssd._current_load.set(state)
+        try:
+            assert engram_ssd.current_load_options() == (False, True, False)
+        finally:
+            engram_ssd._current_load.reset(tok)
+        assert block_fp8.enabled() is True
+        assert block_fp8.use_dfly_lm_head() is False
+        assert moe_sym4.enabled() is True
+
+        class _Holder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = block_fp8.BlockFP8Linear(128, 128)
+                self.sw = moe_sym4.SymmetricInt4SwitchLinear(128, 128, 2)
+
+        holder = _Holder()
+        engram_ssd._apply_runtime_flags(holder, w4a8_prefill=True, fp8_w8a8_prefill=False)
+        assert holder.lin.use_w8a8 is False
+        assert holder.sw.use_w4a8 is True
+    finally:
+        block_fp8.configure_block_fp8(prev_fp8)
+        block_fp8.configure_dfly_fp8_lm_head(prev_head)
+        moe_sym4.configure_sym4_moe(prev_sym4)

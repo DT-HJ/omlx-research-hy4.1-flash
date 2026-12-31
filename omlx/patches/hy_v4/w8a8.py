@@ -90,6 +90,7 @@ _FP8_TO_I8_SRC = r"""
 """
 
 _X_TO_I8_SRC = r"""
+    const uint M = uint(params[0]);
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint m = threadgroup_position_in_grid.x * 8 + sg;
@@ -116,6 +117,7 @@ _X_TO_I8_SRC = r"""
 # Fused values[1, H, L, D] * gate[1, L, H, D] -> int8 xa[L, H*D] + sx[H*D/128, L].
 # D is 256 (Hy4.1) so each 128-col group lies strictly inside one head!
 _GATED_X_TO_I8_SRC = r"""
+    const uint M = uint(params[0]);
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint m = threadgroup_position_in_grid.x * 8 + sg;
@@ -169,6 +171,7 @@ _GEMM_SRC = r"""
     constexpr int BM = WM * TM * kFragM;
     constexpr int BN = WN * kFragN;
     constexpr int KG = K / 128;
+    const int M = params[0];
 
     const int sgid = int(simdgroup_index_in_threadgroup);
     const int sg_m = sgid / WN;
@@ -306,19 +309,19 @@ def _get_kernels():
             )
             k_x2i8 = mx.fast.metal_kernel(
                 name="hy4_x_to_i8_g128",
-                input_names=["x"],
+                input_names=["x", "params"],
                 output_names=["xa", "sx"],
                 source=_X_TO_I8_SRC,
             )
             k_gx2i8 = mx.fast.metal_kernel(
                 name="hy4_gated_x_to_i8_g128",
-                input_names=["values", "gate"],
+                input_names=["values", "gate", "params"],
                 output_names=["xa", "sx"],
                 source=_GATED_X_TO_I8_SRC,
             )
             k_gemm = mx.fast.metal_kernel(
                 name="hy4_fp8_w8a8_gemm",
-                input_names=["xa", "sx", "wi8", "sw"],
+                input_names=["xa", "sx", "wi8", "sw", "params"],
                 output_names=["out"],
                 header=mlx_src + _GEMM_HEADER_TAIL,
                 source=_GEMM_SRC,
@@ -331,7 +334,15 @@ def _get_kernels():
             return None
 
 
-def _run_gemm(xa: mx.array, sx: mx.array, w_fp8: mx.array, w_scale: mx.array, m: int, dtype) -> mx.array | None:
+def _run_gemm(
+    xa: mx.array,
+    sx: mx.array,
+    w_fp8: mx.array,
+    w_scale: mx.array,
+    m: int,
+    m_param: mx.array,
+    dtype,
+) -> mx.array | None:
     kernels = _get_kernels()
     if kernels is None:
         return None
@@ -339,7 +350,7 @@ def _run_gemm(xa: mx.array, sx: mx.array, w_fp8: mx.array, w_scale: mx.array, m:
     n, k = w_fp8.shape
     kg = k // 128
     wi8, sw = k_w2i8(
-        inputs=[w_fp8, w_scale],
+        inputs=[mx.contiguous(w_fp8), mx.contiguous(w_scale)],
         template=[("N", n), ("K", k), ("KG", kg)],
         grid=(((n + 7) // 8) * 256, kg, 1),
         threadgroup=(256, 1, 1),
@@ -355,8 +366,8 @@ def _run_gemm(xa: mx.array, sx: mx.array, w_fp8: mx.array, w_scale: mx.array, m:
     gx = (n + bn - 1) // bn
     gy = (m + bm - 1) // bm
     return k_gemm(
-        inputs=[xa, sx, wi8, sw],
-        template=[("T", dtype), ("M", m), ("N", n), ("K", k), ("WM", wm), ("WN", wn)],
+        inputs=[xa, sx, wi8, sw, m_param],
+        template=[("T", dtype), ("N", n), ("K", k), ("WM", wm), ("WN", wn)],
         grid=(gx * tg, gy, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(m, n)],
@@ -364,15 +375,22 @@ def _run_gemm(xa: mx.array, sx: mx.array, w_fp8: mx.array, w_scale: mx.array, m:
     )[0]
 
 
-def linear_fp8_w8a8(x: mx.array, w_fp8: mx.array, w_scale: mx.array) -> mx.array | None:
+def linear_fp8_w8a8(
+    x: mx.array,
+    w_fp8: mx.array,
+    w_scale: mx.array,
+    *,
+    enabled: bool | None = None,
+) -> mx.array | None:
     """Compute ``x @ dequant(w_fp8, w_scale).T`` via W8A8 INT8 NAX for ``M >= 128``."""
+    active = _w8a8_enabled if enabled is None else bool(enabled)
     n, k = w_fp8.shape
     lead = x.shape[:-1]
     m = 1
     for dim in lead:
         m *= dim
     if (
-        not _w8a8_enabled
+        not active
         or m < _MIN_ROWS
         or mx.default_device() != mx.gpu
         or x.dtype not in (mx.bfloat16, mx.float16)
@@ -387,15 +405,16 @@ def linear_fp8_w8a8(x: mx.array, w_fp8: mx.array, w_scale: mx.array) -> mx.array
         return None
     _, k_x2i8, _, _ = kernels
     kg = k // 128
+    m_param = mx.array([m], dtype=mx.int32)
     xa, sx = k_x2i8(
-        inputs=[x.reshape(m, k)],
-        template=[("T", x.dtype), ("M", m), ("K", k)],
+        inputs=[mx.contiguous(x.reshape(m, k)), m_param],
+        template=[("T", x.dtype), ("K", k)],
         grid=(((m + 7) // 8) * 256, kg, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(m, k), (kg, m)],
         output_dtypes=[mx.int8, mx.bfloat16],
     )
-    y = _run_gemm(xa, sx, w_fp8, w_scale, m, x.dtype)
+    y = _run_gemm(xa, sx, w_fp8, w_scale, m, m_param, x.dtype)
     return None if y is None else y.reshape(*lead, n)
 
 
@@ -406,8 +425,10 @@ def linear_fp8_gated_w8a8(
     w_scale: mx.array,
     *,
     apply_sigmoid: bool = False,
+    enabled: bool | None = None,
 ) -> mx.array | None:
     """Fused ``(values.swapaxes(1,2) * gate).reshape(B, L, H*D) @ w.T`` via W8A8."""
+    active = _w8a8_enabled if enabled is None else bool(enabled)
     if values.ndim != 4 or gate.ndim != 4 or values.shape[0] != 1:
         return None
     b, h, m, d = values.shape
@@ -415,7 +436,7 @@ def linear_fp8_gated_w8a8(
         return None
     n, k = w_fp8.shape
     if (
-        not _w8a8_enabled
+        not active
         or m < _MIN_ROWS
         or k != h * d
         or mx.default_device() != mx.gpu
@@ -432,11 +453,11 @@ def linear_fp8_gated_w8a8(
         return None
     _, _, k_gx2i8, _ = kernels
     kg = k // 128
+    m_param = mx.array([m], dtype=mx.int32)
     xa, sx = k_gx2i8(
-        inputs=[values, gate],
+        inputs=[mx.contiguous(values), mx.contiguous(gate), m_param],
         template=[
             ("T", values.dtype),
-            ("M", m),
             ("K", k),
             ("H", h),
             ("D", d),
@@ -447,5 +468,5 @@ def linear_fp8_gated_w8a8(
         output_shapes=[(m, k), (kg, m)],
         output_dtypes=[mx.int8, mx.bfloat16],
     )
-    y = _run_gemm(xa, sx, w_fp8, w_scale, m, values.dtype)
+    y = _run_gemm(xa, sx, w_fp8, w_scale, m, m_param, values.dtype)
     return None if y is None else y.reshape(b, m, n)

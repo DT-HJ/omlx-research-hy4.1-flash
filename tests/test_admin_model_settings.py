@@ -1482,3 +1482,61 @@ def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
         )
         is not None
     )
+
+
+@pytest.mark.asyncio
+async def test_hy4_settings_accepted_validated_and_gated():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "hy_v4_flash"
+    settings = ModelSettings()
+    req = admin_routes.ModelSettingsRequest(
+        hy4_engram_ssd_offload=True,
+        hy4_block_fp8_native=True,
+        hy4_sym4_moe=True,
+        hy4_w4a8_prefill=True,
+        hy4_fp8_w8a8_prefill=True,
+        hy4_mla_latent_scheme="int8",
+        hy4_dfly_fp8_lm_head=False,
+        hy4_confidence_cut_threshold=0.65,
+    )
+    await _update_settings(pool, settings, req)
+    assert settings.hy4_engram_ssd_offload is True
+    assert settings.hy4_w4a8_prefill is True
+    assert settings.hy4_fp8_w8a8_prefill is True
+    assert settings.hy4_mla_latent_scheme == "int8"
+    assert settings.hy4_confidence_cut_threshold == 0.65
+
+    with pytest.raises(HTTPException) as exc:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(hy4_mla_latent_scheme="fp4"),
+        )
+    assert exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc2:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(hy4_confidence_cut_threshold=1.5),
+        )
+    assert exc2.value.status_code == 400
+
+    with pytest.raises(ValueError):
+        ModelSettings(hy4_confidence_cut_threshold=float("nan"))
+
+    other_pool, other_entry = _failed_pool()
+    other_entry.config_model_type = "qwen4_exp"
+    other_settings = ModelSettings()
+    await _update_settings(
+        other_pool,
+        other_settings,
+        admin_routes.ModelSettingsRequest(
+            hy4_w4a8_prefill=True,
+            hy4_mla_latent_scheme="int8",
+            hy4_confidence_cut_threshold=0.65,
+        ),
+    )
+    assert other_settings.hy4_w4a8_prefill is False
+    assert other_settings.hy4_mla_latent_scheme is None
+    assert other_settings.hy4_confidence_cut_threshold is None

@@ -15,7 +15,7 @@ import numpy as np
 from mlx_vlm.models.base import InputEmbeddingsFeatures
 
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
-from . import block_fp8, moe_sym4
+from . import block_fp8, engram_ssd, moe_sym4
 from .config import ModelConfig, TextConfig, VisionConfig
 from .dfly import DFlyConfig, DFlyModel
 from .language import LanguageModel
@@ -253,9 +253,10 @@ class Model(nn.Module):
         weights = {
             k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
         }
+        fp8_native, use_dfly_head, sym4_enabled = engram_ssd.current_load_options()
         keep_dfly_head = (
-            block_fp8.enabled()
-            and block_fp8.use_dfly_lm_head()
+            fp8_native
+            and use_dfly_head
             and isinstance(self.language_model, nn.Module)
             and "dfly" in self.language_model
             and f"{_DFLY_LM_HEAD_PREFIX}weight" in weights
@@ -285,7 +286,7 @@ class Model(nn.Module):
         experts_mxfp8 = any(k.endswith(".scales") and ".dfly" not in k for k in weights)
         kept_fp8: dict[str, tuple[mx.array, mx.array]] = {}
         can_keep_fp8 = (
-            block_fp8.enabled()
+            fp8_native
             and not experts_mxfp8
             and isinstance(self.language_model, nn.Module)
             and mx.default_device() == mx.gpu
@@ -310,7 +311,7 @@ class Model(nn.Module):
                     weights[base] = dequantize_block_fp8(weights[base], weights.pop(key))
 
         keep_sym4 = (
-            moe_sym4.enabled()
+            sym4_enabled
             and not experts_mxfp8
             and isinstance(self.language_model, nn.Module)
             and mx.default_device() == mx.gpu

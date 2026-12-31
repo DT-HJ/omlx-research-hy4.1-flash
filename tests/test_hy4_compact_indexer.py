@@ -434,3 +434,37 @@ def test_compact_index_cachelist_partial_prefix_restore_uses_pm_boundary(tmp_pat
             ).item()
     finally:
         ssd.close()
+
+
+def test_mtp_partial_rollback_is_atomic_when_index_cannot_trim():
+    from types import SimpleNamespace
+
+    from mlx_lm.models.cache import CacheList
+
+    from omlx.patches.hy_v4.index_cache import CompressedIndexCache
+    from omlx.patches.hy_v4.language import LanguageModel
+    from omlx.patches.hy_v4.latent_cache import MLALatentInt8Cache
+
+    kv = MLALatentInt8Cache()
+    kv.update_quant(
+        mx.zeros((1, 1, 20, 16), dtype=mx.bfloat16),
+        mx.zeros((1, 1, 20, 8), dtype=mx.bfloat16),
+    )
+    idx = CompressedIndexCache(ratio=4, tail_limit=8, tail_slack=0)
+    idx.append(mx.zeros((1, 20, 8), dtype=mx.bfloat16), mx.zeros((1, 5, 8), dtype=mx.bfloat16))
+    # Simulate a boundary state with tail_start > 0 and tail_len == 2.
+    idx.state = (mx.zeros((1, 1, 4, 8), dtype=mx.bfloat16), mx.zeros((1, 1, 2, 8), dtype=mx.bfloat16))
+    idx.offset = 18
+    idx.tail_len = 2
+    idx.num_groups = 4
+    assert not idx.can_trim(3)
+    ok = LanguageModel.mtp_partial_rollback(SimpleNamespace(), [CacheList(kv, idx)], 0, 3)
+    assert ok is False
+    assert kv.offset == 20
+    assert idx.offset == 18
+
+    # from_state without meta_state preserves tail_len % ratio.
+    restored = CompressedIndexCache.from_state(
+        (mx.zeros((1, 1, 4, 8), dtype=mx.bfloat16), mx.zeros((1, 1, 3, 8), dtype=mx.bfloat16))
+    )
+    assert restored.offset == 19

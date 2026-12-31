@@ -269,6 +269,14 @@ class BlockFP8Linear(nn.Module):
         k_blk = (input_dims + _BLOCK - 1) // _BLOCK
         self.weight = mx.zeros((output_dims, input_dims), dtype=mx.uint8)
         self.weight_scale = mx.ones((n_blk, k_blk), dtype=mx.bfloat16)
+        self.use_w8a8: bool | None = None
+
+    def w8a8_active(self) -> bool:
+        if self.use_w8a8 is not None:
+            return self.use_w8a8
+        from . import w8a8
+
+        return w8a8.enabled()
 
     def __call__(self, x: mx.array) -> mx.array:
         n, k = self.weight.shape
@@ -307,7 +315,9 @@ class BlockFP8Linear(nn.Module):
             return y.reshape(*lead, n)
         from . import w8a8
 
-        y_w8a8 = w8a8.linear_fp8_w8a8(x, self.weight, self.weight_scale)
+        y_w8a8 = w8a8.linear_fp8_w8a8(
+            x, self.weight, self.weight_scale, enabled=self.use_w8a8
+        )
         if y_w8a8 is not None:
             return y_w8a8
         w_bf16 = dequant_fast_bf16(self.weight, self.weight_scale)

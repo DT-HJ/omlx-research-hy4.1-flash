@@ -185,3 +185,35 @@ def test_sym4_sanitize_drops_biases_and_compiles(monkeypatch):
         assert out.shape == sample.shape
     finally:
         moe_sym4.configure_sym4_moe(prev)
+
+
+def test_sym4_w4a8_per_instance_isolation_and_unseen_rows():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("GPU required")
+    num_experts, k, n, top_k = 32, 512, 512, 16
+    ref, sym_on = _build_switches(num_experts, k, n)
+    _, sym_off = _build_switches(num_experts, k, n)
+    for proj in sym_on.projections():
+        proj.use_w4a8 = True
+    for proj in sym_off.projections():
+        proj.use_w4a8 = False
+    mx.random.seed(505)
+    x = (mx.random.normal((137, k)) * 0.5).astype(mx.bfloat16)
+    logits = mx.random.normal((137, num_experts))
+    inds = mx.argpartition(-logits, kth=top_k - 1, axis=-1)[:, :top_k]
+    scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1).astype(
+        mx.float32
+    )
+    y_ref = ref(x, inds, scores=scores, weighted_sum=True)
+    prev = moe_sym4.w4a8_prefill_enabled()
+    try:
+        moe_sym4.configure_w4a8_prefill(False)
+        y_on = moe_sym4.prefill_experts_sym4(sym_on, x, inds, scores, 10.0)
+        moe_sym4.configure_w4a8_prefill(True)
+        y_off = moe_sym4.prefill_experts_sym4(sym_off, x, inds, scores, 10.0)
+        assert y_on is not None and y_off is not None
+        mx.eval(y_ref, y_on, y_off)
+        assert _cos(y_ref, y_on) > 0.999
+        assert mx.max(mx.abs(y_ref.astype(mx.float32) - y_off.astype(mx.float32))).item() < 1e-3
+    finally:
+        moe_sym4.configure_w4a8_prefill(prev)

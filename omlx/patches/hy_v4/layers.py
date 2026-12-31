@@ -691,7 +691,7 @@ class Attention(nn.Module):
             and mx.default_device() == mx.gpu
             and x.dtype in (mx.bfloat16, mx.float16)
             and isinstance(self.o_proj, block_fp8.BlockFP8Linear)
-            and w8a8.enabled()
+            and self.o_proj.w8a8_active()
             and self.v_head_dim % 128 == 0
             and self.o_proj.weight.shape[0] % 128 == 0
             and self.o_proj.weight.shape[1] == self.num_heads * self.v_head_dim
@@ -813,6 +813,7 @@ class Attention(nn.Module):
                 self.o_proj.weight,
                 self.o_proj.weight_scale,
                 apply_sigmoid=apply_sigmoid,
+                enabled=self.o_proj.use_w8a8,
             )
             if fused is not None:
                 if "post_proj_norm" in self:

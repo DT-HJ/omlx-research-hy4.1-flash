@@ -500,6 +500,13 @@ class ModelSettingsRequest(BaseModel):
     qwen4_ple_ssd_offload: bool | None = None
     deepseek_v41_engram_ssd_offload: bool | None = None
     hy4_engram_ssd_offload: bool | None = None
+    hy4_block_fp8_native: bool | None = None
+    hy4_sym4_moe: bool | None = None
+    hy4_w4a8_prefill: bool | None = None
+    hy4_fp8_w8a8_prefill: bool | None = None
+    hy4_mla_latent_scheme: str | None = None
+    hy4_dfly_fp8_lm_head: bool | None = None
+    hy4_confidence_cut_threshold: float | None = None
     deepseek_v41_ced_prefill_enabled: bool | None = None
     prefill_helper_node_id: str | None = None
     prefill_helper_layers: int | None = None
@@ -3436,6 +3443,47 @@ async def update_model_settings(
         current_settings.hy4_engram_ssd_offload = bool(
             request.hy4_engram_ssd_offload
             and entry.config_model_type == "hy_v4_flash"
+        )
+    is_hy4_flash = entry.config_model_type == "hy_v4_flash"
+    if "hy4_block_fp8_native" in sent and is_hy4_flash:
+        current_settings.hy4_block_fp8_native = (
+            True
+            if request.hy4_block_fp8_native is None
+            else bool(request.hy4_block_fp8_native)
+        )
+    if "hy4_sym4_moe" in sent and is_hy4_flash:
+        current_settings.hy4_sym4_moe = (
+            True if request.hy4_sym4_moe is None else bool(request.hy4_sym4_moe)
+        )
+    if "hy4_w4a8_prefill" in sent and is_hy4_flash:
+        current_settings.hy4_w4a8_prefill = bool(request.hy4_w4a8_prefill)
+    if "hy4_fp8_w8a8_prefill" in sent and is_hy4_flash:
+        current_settings.hy4_fp8_w8a8_prefill = bool(request.hy4_fp8_w8a8_prefill)
+    if "hy4_dfly_fp8_lm_head" in sent and is_hy4_flash:
+        current_settings.hy4_dfly_fp8_lm_head = bool(request.hy4_dfly_fp8_lm_head)
+    if "hy4_mla_latent_scheme" in sent:
+        from ..model_settings import normalize_hy4_mla_latent_scheme
+
+        try:
+            normalized_mla = normalize_hy4_mla_latent_scheme(
+                request.hy4_mla_latent_scheme
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        current_settings.hy4_mla_latent_scheme = (
+            normalized_mla if is_hy4_flash else None
+        )
+    if "hy4_confidence_cut_threshold" in sent:
+        from ..model_settings import normalize_hy4_confidence_cut_threshold
+
+        try:
+            normalized_cut = normalize_hy4_confidence_cut_threshold(
+                request.hy4_confidence_cut_threshold
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        current_settings.hy4_confidence_cut_threshold = (
+            normalized_cut if is_hy4_flash else None
         )
     if "thinking_budget_enabled" in sent:
         current_settings.thinking_budget_enabled = (

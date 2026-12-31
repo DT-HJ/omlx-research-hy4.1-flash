@@ -699,6 +699,12 @@ class LanguageModel(nn.Module):
                 entries.extend(getattr(c, "caches", None) or (c,))
         if not all(e.is_trimmable() for e in entries):
             return False
+        if not all(
+            e.can_trim(rejected)
+            for e in entries
+            if callable(getattr(e, "can_trim", None))
+        ):
+            return False
         return all(e.trim(rejected) == rejected for e in entries)
 
     @property

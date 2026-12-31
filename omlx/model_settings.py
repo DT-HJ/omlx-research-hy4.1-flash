@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -289,6 +290,43 @@ def specprefill_draft(settings: Any) -> str | None:
     if not _setting(settings, "specprefill_enabled"):
         return None
     return _setting(settings, "specprefill_draft_model") or None
+
+
+def normalize_hy4_mla_latent_scheme(value: Optional[str]) -> Optional[str]:
+    """Normalize Hy4 MLA latent KV scheme (None/'bf16' -> None, 'int8' -> 'int8')."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("hy4_mla_latent_scheme must be 'bf16', 'int8', or null")
+    cleaned = value.strip().lower()
+    if cleaned in ("", "bf16"):
+        return None
+    if cleaned == "int8":
+        return "int8"
+    raise ValueError("hy4_mla_latent_scheme must be 'bf16', 'int8', or null")
+
+
+def normalize_hy4_confidence_cut_threshold(
+    value: Optional[float],
+) -> Optional[float]:
+    """Validate optional DFly2.1 ConfidenceCut probability threshold in (0, 1]."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            "hy4_confidence_cut_threshold must be a finite number in (0, 1] or null"
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "hy4_confidence_cut_threshold must be a finite number in (0, 1] or null"
+        ) from exc
+    if not math.isfinite(parsed) or not (0.0 < parsed <= 1.0):
+        raise ValueError(
+            "hy4_confidence_cut_threshold must be a finite number in (0, 1] or null"
+        )
+    return parsed
 
 
 def a8_prefill_on(settings: Any) -> bool:
@@ -778,6 +816,12 @@ class ModelSettings:
             validate_kv_compression_settings(
                 self.turboquant_kv_scheme, self.turboquant_kv_bits
             )
+        self.hy4_mla_latent_scheme = normalize_hy4_mla_latent_scheme(
+            self.hy4_mla_latent_scheme
+        )
+        self.hy4_confidence_cut_threshold = normalize_hy4_confidence_cut_threshold(
+            self.hy4_confidence_cut_threshold
+        )
         # Native MTP is mutually exclusive with DFlash (also speculative).
         # Reject the combo at construction time so the conflict surfaces in
         # the admin UI / API rather than at model load. TurboQuant KV is

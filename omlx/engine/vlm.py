@@ -2304,29 +2304,24 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "hy_v4_flash" and getattr(
                     self._model_settings, "hy4_engram_ssd_offload", False
                 ):
-                    from ..patches.hy_v4 import block_fp8, moe_sym4, w8a8
                     from ..patches.hy_v4.engram_ssd import load
 
                     ms = self._model_settings
-                    block_fp8.configure_block_fp8(
-                        bool(getattr(ms, "hy4_block_fp8_native", True))
-                    )
-                    block_fp8.configure_dfly_fp8_lm_head(
-                        bool(getattr(ms, "hy4_dfly_fp8_lm_head", False))
-                    )
-                    moe_sym4.configure_sym4_moe(
-                        bool(getattr(ms, "hy4_sym4_moe", True))
-                    )
-                    moe_sym4.configure_w4a8_prefill(
-                        bool(getattr(ms, "hy4_w4a8_prefill", False))
-                    )
-                    w8a8.configure_fp8_w8a8(
-                        bool(getattr(ms, "hy4_fp8_w8a8_prefill", False))
-                    )
                     model, processor = load(
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
                         lazy=getattr(ms, "moe_expert_offload_enabled", False),
+                        block_fp8_native=bool(
+                            getattr(ms, "hy4_block_fp8_native", True)
+                        ),
+                        dfly_fp8_lm_head=bool(
+                            getattr(ms, "hy4_dfly_fp8_lm_head", False)
+                        ),
+                        sym4_moe=bool(getattr(ms, "hy4_sym4_moe", True)),
+                        w4a8_prefill=bool(getattr(ms, "hy4_w4a8_prefill", False)),
+                        fp8_w8a8_prefill=bool(
+                            getattr(ms, "hy4_fp8_w8a8_prefill", False)
+                        ),
                     )
                     lm = getattr(model, "language_model", None)
                     mla_scheme = getattr(ms, "hy4_mla_latent_scheme", None)

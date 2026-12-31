@@ -108,3 +108,46 @@ def test_swa_nax_split_matches_concat(has_sinks: bool):
     assert ref is not None and got is not None
     mx.eval(ref, got)
     assert mx.array_equal(ref, got).item()
+
+
+def test_w8a8_per_instance_isolation_and_noncontiguous_gated():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("GPU required")
+    h, m, d, n = 4, 137, 256, 256
+    k = h * d
+    mx.random.seed(41)
+    raw = mx.random.randint(0, 120, (n, k), dtype=mx.uint8) + mx.random.randint(
+        0, 2, (n, k), dtype=mx.uint8
+    ) * mx.array(128, dtype=mx.uint8)
+    sc = mx.random.uniform(0.001, 0.02, (n // 128, k // 128), dtype=mx.bfloat16)
+    lin_on = block_fp8.BlockFP8Linear(n, k)
+    lin_on.weight, lin_on.weight_scale, lin_on.use_w8a8 = raw, sc, True
+    lin_off = block_fp8.BlockFP8Linear(n, k)
+    lin_off.weight, lin_off.weight_scale, lin_off.use_w8a8 = raw, sc, False
+
+    x = (mx.random.normal((m, k)) * 0.25).astype(mx.bfloat16)
+    ref_bf16 = x @ dequantize_block_fp8(raw, sc).T
+    prev = w8a8.enabled()
+    try:
+        w8a8.configure_fp8_w8a8(False)
+        assert lin_on.w8a8_active() is True
+        assert lin_off.w8a8_active() is False
+        y_on = lin_on(x)
+        w8a8.configure_fp8_w8a8(True)
+        y_off = lin_off(x)
+        mx.eval(ref_bf16, y_on, y_off)
+        assert _cos(ref_bf16, y_on) > 0.9998
+        assert mx.array_equal(ref_bf16, y_off).item()
+
+        # Transposed/sliced views are non-contiguous and must still match.
+        v_src = (mx.random.normal((1, m, h, d)) * 0.25).astype(mx.bfloat16)
+        g_src = (mx.random.normal((1, h, m, d)) * 0.5).astype(mx.bfloat16)
+        values = v_src.swapaxes(1, 2)
+        gate = g_src.swapaxes(1, 2)
+        ref_g = (values.swapaxes(1, 2) * gate).reshape(1, m, k) @ dequantize_block_fp8(raw, sc).T
+        got_g = w8a8.linear_fp8_gated_w8a8(values, gate, raw, sc, enabled=True)
+        assert got_g is not None
+        mx.eval(ref_g, got_g)
+        assert _cos(ref_g, got_g) > 0.9998
+    finally:
+        w8a8.configure_fp8_w8a8(prev)

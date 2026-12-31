@@ -96,8 +96,22 @@ def plan_engram_ssd(model_path: str | Path) -> Plan:
 
 
 class _Load:
-    def __init__(self, plan):
+    def __init__(
+        self,
+        plan,
+        *,
+        block_fp8_native: bool | None = None,
+        dfly_fp8_lm_head: bool | None = None,
+        sym4_moe: bool | None = None,
+        w4a8_prefill: bool | None = None,
+        fp8_w8a8_prefill: bool | None = None,
+    ):
         self.plan = plan
+        self.block_fp8_native = block_fp8_native
+        self.dfly_fp8_lm_head = dfly_fp8_lm_head
+        self.sym4_moe = sym4_moe
+        self.w4a8_prefill = w4a8_prefill
+        self.fp8_w8a8_prefill = fp8_w8a8_prefill
         self.readers = {}
         self.prefetch = None
         self.next_prefetch = None
@@ -119,6 +133,29 @@ _current_load: ContextVar[_Load | None] = ContextVar(
 )
 _hook_lock = Lock()
 _hooks_installed = False
+
+
+def current_load_options() -> tuple[bool, bool, bool]:
+    """Return ``(block_fp8_native, dfly_fp8_lm_head, sym4_moe)`` for the active load.
+
+    Reads per-load options from the ``ContextVar`` when inside :func:`load` so
+    concurrent or sequential model loads never mutate process-global flags.
+    Falls back to the module-level helpers for standalone tests/scripts.
+    """
+    from . import block_fp8, moe_sym4
+
+    state = _current_load.get()
+    if state is None:
+        return block_fp8.enabled(), block_fp8.use_dfly_lm_head(), moe_sym4.enabled()
+    return (
+        block_fp8.enabled()
+        if state.block_fp8_native is None
+        else bool(state.block_fp8_native),
+        block_fp8.use_dfly_lm_head()
+        if state.dfly_fp8_lm_head is None
+        else bool(state.dfly_fp8_lm_head),
+        moe_sym4.enabled() if state.sym4_moe is None else bool(state.sym4_moe),
+    )
 
 
 def open_embedding(layer):
@@ -156,16 +193,22 @@ def _install_load_hooks(vlm_utils):
 
         def read_shard(path):
             state = _current_load.get()
-            skipped = state.plan.skipped.get(Path(path).absolute()) if state else None
+            skipped = state.plan.skipped.get(Path(path).resolve()) if state else None
             if not skipped:
                 return read(path)
             return {k: v for k, v in read(path).items() if k not in skipped}
 
         def transform_hy4_weights(weights, quantization_config):
             state = _current_load.get()
+            if state is None:
+                return transform_quantized(weights, quantization_config)
+            fp8_native = (
+                block_fp8.enabled()
+                if state.block_fp8_native is None
+                else bool(state.block_fp8_native)
+            )
             if (
-                state is None
-                or not block_fp8.enabled()
+                not fp8_native
                 or not isinstance(quantization_config, dict)
                 or quantization_config.get("quant_method") != "compressed-tensors"
                 or quantization_config.get("format")
@@ -174,7 +217,11 @@ def _install_load_hooks(vlm_utils):
                 return transform_quantized(weights, quantization_config)
             import mlx.core as mx
 
-            keep_dfly_head = block_fp8.use_dfly_lm_head()
+            keep_dfly_head = (
+                block_fp8.use_dfly_lm_head()
+                if state.dfly_fp8_lm_head is None
+                else bool(state.dfly_fp8_lm_head)
+            )
             raw_fp8: dict[str, tuple[mx.array, mx.array]] = {}
             packed = {
                 k[: -len(".weight_packed")]
@@ -231,11 +278,40 @@ def _install_load_hooks(vlm_utils):
         _hooks_installed = True
 
 
-def load(model_path, *, trust_remote_code=False, lazy=False):
+def _apply_runtime_flags(model, *, w4a8_prefill: bool | None, fp8_w8a8_prefill: bool | None):
+    if w4a8_prefill is None and fp8_w8a8_prefill is None:
+        return
+    from . import block_fp8, moe_sym4
+
+    for _, mod in model.named_modules():
+        if fp8_w8a8_prefill is not None and isinstance(mod, block_fp8.BlockFP8Linear):
+            mod.use_w8a8 = bool(fp8_w8a8_prefill)
+        if w4a8_prefill is not None and isinstance(mod, moe_sym4.SymmetricInt4SwitchLinear):
+            mod.use_w4a8 = bool(w4a8_prefill)
+
+
+def load(
+    model_path,
+    *,
+    trust_remote_code=False,
+    lazy=False,
+    block_fp8_native: bool | None = None,
+    dfly_fp8_lm_head: bool | None = None,
+    sym4_moe: bool | None = None,
+    w4a8_prefill: bool | None = None,
+    fp8_w8a8_prefill: bool | None = None,
+):
     """Load Hy4 Flash with its Engram tables read from SSD."""
     from mlx_vlm import utils
 
-    state = _Load(plan_engram_ssd(model_path))
+    state = _Load(
+        plan_engram_ssd(model_path),
+        block_fp8_native=block_fp8_native,
+        dfly_fp8_lm_head=dfly_fp8_lm_head,
+        sym4_moe=sym4_moe,
+        w4a8_prefill=w4a8_prefill,
+        fp8_w8a8_prefill=fp8_w8a8_prefill,
+    )
     _install_load_hooks(utils)
     token = _current_load.set(state)
     try:
@@ -249,6 +325,11 @@ def load(model_path, *, trust_remote_code=False, lazy=False):
         raise
     finally:
         _current_load.reset(token)
+    _apply_runtime_flags(
+        model,
+        w4a8_prefill=w4a8_prefill,
+        fp8_w8a8_prefill=fp8_w8a8_prefill,
+    )
     from ..deepseek_v41.storage import EngramPrefetch
 
     state.prefetch = EngramPrefetch()

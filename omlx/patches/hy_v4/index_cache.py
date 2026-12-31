@@ -163,6 +163,14 @@ class CompressedIndexCache(_BaseCache):
     def is_trimmable(self) -> bool:
         return True
 
+    def can_trim(self, n: int) -> bool:
+        n = int(n)
+        if n <= 0:
+            return True
+        if n > self.offset:
+            return False
+        return self.tail_start <= 0 or n <= self.tail_len
+
     def trim(self, n: int) -> int:
         n = int(n)
         if n <= 0:
@@ -252,7 +260,7 @@ class CompressedIndexCache(_BaseCache):
             return obj
         obj = cls()
         obj.state = state
-        obj.offset = obj.num_groups * obj.ratio
+        obj.offset = obj.num_groups * obj.ratio + (obj.tail_len % obj.ratio)
         return obj
 
     def filter(self, batch_indices):
@@ -452,6 +460,14 @@ class BatchCompressedIndexCache(_BaseCache):
 
     def is_trimmable(self) -> bool:
         return True
+
+    def can_trim(self, n: int) -> bool:
+        n = int(n)
+        if n <= 0:
+            return True
+        if n > self._idx:
+            return False
+        return (self._idx - self.tail_len) <= 0 or n <= self.tail_len
 
     def trim(self, n: int) -> int:
         n = int(n)
