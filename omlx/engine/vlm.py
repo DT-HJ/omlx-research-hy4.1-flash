@@ -2859,15 +2859,16 @@ class VLMBatchedEngine(BaseEngine):
         scheduler_config.moe_offload_active = bool(moe_offload_wrapped)
 
         packs_own_kv = (
-            self.model_type == "mistral_large5"
+            self.model_type in {"mistral_large5", "hy_v4_flash"}
             and getattr(self._model_settings, "turboquant_kv_enabled", False)
             and self._model_settings.turboquant_kv_scheme == "affine8"
         )
         if packs_own_kv:
             self._vlm_model.language_model.configure_kv_affine8(True)
             logger.info(
-                "KV cache compression enabled for Mistral Large 5: "
-                "sparse-attention K/V cached as 8-bit rows"
+                "KV cache compression enabled for %s: "
+                "sparse-attention K/V cached as 8-bit rows",
+                self.model_type,
             )
 
         engine_config = EngineConfig(
@@ -2913,10 +2914,11 @@ class VLMBatchedEngine(BaseEngine):
         wire_moe_offload_slot_hooks(scheduler, self._vlm_model)
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
-            if tq_enabled and self.model_type == "glm5_next":
+            if tq_enabled and self.model_type in {"glm5_next", "hy_v4_flash"} and not packs_own_kv:
                 logger.warning(
-                    "TurboQuant KV cache is not supported for GLM-5.3-Flash's "
-                    "composite latent/indexer cache; using the native cache layout"
+                    "TurboQuant KV cache is not supported for %s's "
+                    "composite latent/indexer cache; using the native cache layout",
+                    self.model_type,
                 )
                 tq_enabled = False
             if tq_enabled and not packs_own_kv:

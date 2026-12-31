@@ -9,6 +9,7 @@ from mlx_lm.models.cache import RotatingKVCache
 
 from ...cache._rotating_subclass import PrefillReadyRotatingKVCache
 from ..mlx_lm_mtp.cache_rollback import stage_functional_rotating_update
+from . import mla_affine8
 from .layers import hc_expand
 
 logger = logging.getLogger(__name__)
@@ -245,7 +246,7 @@ class LayerStack:
         graph = self.graphs.get(key)
         if graph is None:
             graph = self.graphs[key] = _build_sliding(block, following)
-            logger.debug("Hy4 short verify: compile sliding layers %d–%d", i, end - 1)
+            logger.debug("Hy4 short verify: compile sliding layers %d-%d", i, end - 1)
         windows = windows[i:end]
         window = windows[0]
         size = window.keys.shape[2]
@@ -294,9 +295,19 @@ class LayerStack:
         kv, topk, gate, q, qp, k, kp, sinks = attn._prepare_cache(
             x, projected, mask, window, prev_topk, positions
         )
-        keys, values = kv.update_and_fetch(k, kp)
+        quant_kv = attn.kv_affine8 and attn.kind == "sparse"
+        if quant_kv:
+            packed_keys, packed_pe = kv.update_and_fetch(
+                mla_affine8.pack(k),
+                mx.contiguous(kp.astype(q.dtype)).view(mx.uint8),
+            )
+            keys = packed_keys
+            values = mx.contiguous(packed_pe).view(q.dtype)
+        else:
+            keys, values = kv.update_and_fetch(k, kp)
         sliding = (
-            attn.kind == "sliding"
+            not quant_kv
+            and attn.kind == "sliding"
             and topk is None
             and isinstance(mask, mx.array)
             and 512 <= keys.shape[2] < 512 + x.shape[1]
@@ -313,6 +324,10 @@ class LayerStack:
         args = gate, streams, post, weight, next_weight
         if sliding:
             streams, prepared = graph(*args, q, qp, keys, values, mask, sinks)
+        elif quant_kv:
+            qkeys = mla_affine8.unpack(keys, dtype=q.dtype)
+            attended = attn._verify(q, qp, qkeys, values, topk, mask, sinks)
+            streams, prepared = graph(attended, *args)
         else:
             attended = attn._verify(q, qp, keys, values, topk, mask, sinks)
             streams, prepared = graph(attended, *args)

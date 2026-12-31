@@ -773,3 +773,7 @@ def test_hy4_memory_monitor_kv_bytes_per_token():
     )
     bf16_b = estimate_hy4_kv_bytes_per_token(cfg, 2)
     assert bf16_b == float(12 * (1152 + 512) + 16)
+    cfg.kv_affine8 = True
+    a8_b = estimate_hy4_kv_bytes_per_token(cfg, 2)
+    assert a8_b == float(12 * (516 + 128 + 512) + 16)
+    assert a8_b < bf16_b * 0.70

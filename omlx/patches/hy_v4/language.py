@@ -20,7 +20,7 @@ from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
 from ..deepseek_v41.storage import ADVISE_MAX_ROWS, DiskEngramEmbedding
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
-from . import exact, moe_sym4, verify_dispatch
+from . import exact, mla_affine8, moe_sym4, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import Engram, engram_prefetch_scope
@@ -363,6 +363,26 @@ def set_dspark_verify_armed(flag: bool) -> None:
     verify_dispatch.set_armed(flag)
 
 
+def _dfly_history(kv, index, first, end, dtype):
+    """Build one DFly attention history entry (unpacking packed Affine8 KV)."""
+    is_int8 = kv.keys.dtype == mx.uint8
+    pe = kv.values.view(dtype) if is_int8 else kv.values
+    if index is None:
+        lat = (
+            mla_affine8.unpack(kv.keys[..., first:end, :], dtype=dtype)
+            if is_int8
+            else kv.keys[..., first:end, :]
+        )
+        return lat, pe[..., first:end, :], None
+    valid = (index >= first) & (index < end)
+    safe = mx.maximum(mx.minimum(index, end - 1), first)
+    lat = (
+        mla_affine8.gather_unpack(kv.keys, safe, dtype=dtype)
+        if is_int8
+        else kv.keys[:, :, safe]
+    )
+    return lat, pe[:, :, safe], valid
+
 class LanguageModel(nn.Module):
     """Hy4 text model, also the embedded-drafter host for oMLX's MTP loop.
 
@@ -389,6 +409,14 @@ class LanguageModel(nn.Module):
         # Not an array attribute, which nn.Module would count as a parameter.
         self._position_delta = SimpleNamespace(value=None)
         self.configure_mtp(False)
+
+    def configure_kv_affine8(self, enabled: bool) -> None:
+        """Cache sparse-attention MLA latents as 8-bit rows (``kv_affine8``)."""
+        flag = bool(enabled)
+        self.config.kv_affine8 = flag
+        for layer in self.layers:
+            if layer.self_attn.kind == "sparse":
+                layer.self_attn.kv_affine8 = flag
 
     def configure_mtp(self, enabled: bool, depth: int = 5) -> None:
         """Arm DFly2 drafting (only when the drafter is attached)."""
@@ -445,7 +473,9 @@ class LanguageModel(nn.Module):
         left = getattr(extent, "left_padding", None)
         if padded_end is None:
             padded_end, left = extent.offset, None
-        if not isinstance(padded_end, int) or padded_end - num_drafts <= 2048:
+        if not isinstance(padded_end, int) or padded_end - num_drafts <= 0:
+            return None
+        if left is not None and padded_end - num_drafts <= 2048:
             return None
         # The accepted row leaves the cache at the same extent as a trim of
         # num_drafts - row. The retained keys themselves are unchanged.
@@ -457,20 +487,21 @@ class LanguageModel(nn.Module):
             if kv.keys is None or kv.values is None or kv.keys.shape[2] < padded_end:
                 return None
             topk = self.layers[index_layer].self_attn._captured_topk
-            if isinstance(topk, list):
-                if len(topk) != width or any(entry is None for entry in topk):
-                    return None
-                topk = mx.stack([entry[0, 0, 0] for entry in topk])
-            elif topk is not None and topk.shape[:3] == (1, 1, width):
-                topk = topk[0, 0]
+            if topk is None and left is None and padded_end <= 2048:
+                index = mx.arange(padded_end, dtype=mx.int32)
             else:
-                return None
-            if topk.shape[-1] != 2048:
-                return None
-            index = mx.take(topk, row, axis=0).reshape(2048)
-            valid = (index >= first) & (index < end)
-            safe = mx.maximum(mx.minimum(index, end - 1), first)
-            histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
+                if isinstance(topk, list):
+                    if len(topk) != width or any(entry is None for entry in topk):
+                        return None
+                    topk = mx.stack([entry[0, 0, 0] for entry in topk])
+                elif topk is not None and topk.shape[:3] == (1, 1, width):
+                    topk = topk[0, 0]
+                else:
+                    return None
+                if topk.shape[-1] != 2048:
+                    return None
+                index = mx.take(topk, row, axis=0).reshape(2048)
+            histories.append(_dfly_history(kv, index, first, end, hidden.dtype))
 
         start = end - first
         if self._position_delta.value is not None:
@@ -511,15 +542,8 @@ class LanguageModel(nn.Module):
             if isinstance(topk, list):
                 # An exact verify block keeps one selection per row.
                 topk, pick = topk[row], 0
-            if topk is None:
-                # Shorter than the indexer's top-k: every committed slot.
-                latent = kv.keys[..., first:end, :]
-                histories.append((latent, kv.values[..., first:end, :], None))
-                continue
-            index = topk[0, 0, pick]
-            valid = (index >= first) & (index < end)
-            safe = mx.clip(index, first, end - 1)
-            histories.append((kv.keys[:, :, safe], kv.values[:, :, safe], valid))
+            index = None if topk is None else topk[0, 0, pick]
+            histories.append(_dfly_history(kv, index, first, end, hidden_rows.dtype))
         start = end - first
         if self._position_delta.value is not None:
             # Image context: the anchor's position is its slot plus the delta.

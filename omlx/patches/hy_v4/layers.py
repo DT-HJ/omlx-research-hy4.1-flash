@@ -23,7 +23,16 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import block_fp8, exact, indexing, moe_sym4, swa_nax, verify_dispatch, w8a8
+from . import (
+    block_fp8,
+    exact,
+    indexing,
+    mla_affine8,
+    moe_sym4,
+    swa_nax,
+    verify_dispatch,
+    w8a8,
+)
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -583,6 +592,8 @@ class Attention(nn.Module):
     the last ``sliding_window`` keys.
     """
 
+    kv_affine8 = False
+
     def __init__(self, args: TextConfig, layer: int):
         super().__init__()
         self.kind = args.attention_kinds[layer]
@@ -617,6 +628,7 @@ class Attention(nn.Module):
                 self.indexer = Indexer(args)
         self._capture_topk = False
         self._captured_topk = None
+        self.kv_affine8 = bool(args.kv_affine8 and self.kind == "sparse")
 
     @property
     def index_module(self) -> nn.Module | None:
@@ -633,7 +645,9 @@ class Attention(nn.Module):
             return cache, None
         return cache[0], (cache[1] if len(cache.caches) > 1 else None)
 
-    def _project_inputs(self, x, *, apply_sigmoid: bool = True):
+    def _project_inputs(
+        self, x, *, norm_latent: bool = True, apply_sigmoid: bool = True
+    ):
         b, length, _ = x.shape
         gate = exact.linear(self.linear_gate, x)
         if apply_sigmoid:
@@ -646,7 +660,9 @@ class Attention(nn.Module):
         latent, k_pe = mx.split(
             exact.linear(self.kv_a_proj_with_mqa, x), [self.rank], axis=-1
         )
-        latent = self.kv_a_layernorm(latent)[:, None]
+        if norm_latent:
+            latent = self.kv_a_layernorm(latent)
+        latent = latent[:, None]
         k_pe = k_pe.reshape(b, 1, length, self.rope_dim)
         return gate, qr, q_nope, q_pe, latent, k_pe
 
@@ -689,7 +705,14 @@ class Attention(nn.Module):
         return_values=False,
     ):
         b, length = x.shape[:2]
+        kv_peek, _ = self._caches(cache)
         is_exact = exact.block(x)
+        is_quant = (
+            self.kv_affine8
+            and self.kind == "sparse"
+            and kv_peek is not None
+        )
+        use_fused_quant = is_quant and self.rank == mla_affine8.LATENT_DIM
         defer_gate_sigmoid = (
             not is_exact
             and not return_values
@@ -704,7 +727,11 @@ class Attention(nn.Module):
         )
         kv_cache, topk, gate, q_nope, q_pe, latent, k_pe, sinks = self._prepare_cache(
             x,
-            self._project_inputs(x, apply_sigmoid=not defer_gate_sigmoid),
+            self._project_inputs(
+                x,
+                norm_latent=not use_fused_quant,
+                apply_sigmoid=not defer_gate_sigmoid,
+            ),
             mask,
             cache,
             prev_topk,
@@ -712,7 +739,15 @@ class Attention(nn.Module):
         )
         if is_exact:
             out = self._exact_rows(
-                q_nope, q_pe, latent, k_pe, topk, mask, kv_cache, sinks
+                q_nope,
+                q_pe,
+                latent,
+                k_pe,
+                topk,
+                mask,
+                kv_cache,
+                sinks,
+                use_fused_quant=use_fused_quant,
             )
             if return_values:
                 return (out, gate), topk
@@ -721,6 +756,74 @@ class Attention(nn.Module):
             if "post_proj_norm" in self:
                 out = self.post_proj_norm(out)
             return out, topk
+        if is_quant:
+            prev_len = (
+                int(kv_cache._idx)
+                if hasattr(kv_cache, "_idx")
+                else int(kv_cache.offset)
+            )
+            need_bf16 = topk is None and prev_len == 0
+            if use_fused_quant:
+                packed_k, normed = mla_affine8.rmsnorm_pack(
+                    latent,
+                    self.kv_a_layernorm.weight,
+                    self.kv_a_layernorm.eps,
+                    emit_bf16=need_bf16,
+                )
+            else:
+                packed_k = mla_affine8.pack(latent)
+                normed = latent if need_bf16 else None
+            packed_keys, packed_pe_u8 = kv_cache.update_and_fetch(
+                packed_k, mx.contiguous(k_pe.astype(q_nope.dtype)).view(mx.uint8)
+            )
+            k_pe_all = mx.contiguous(packed_pe_u8).view(q_nope.dtype)
+            if (
+                topk is not None
+                and length > _VERIFY_ROWS
+                and self.num_heads in (32, 64)
+                and self.rank == mla_affine8.LATENT_DIM
+                and self.rope_dim == 64
+                and topk.shape[-1] == 2048
+                and q_nope.dtype in (mx.float16, mx.bfloat16)
+            ):
+                q_latent = self.embed_q(q_nope).astype(q_nope.dtype)
+                nax_out = mla_affine8.sparse_mla_attention_nax_packed(
+                    q_latent,
+                    kv_cache.keys,
+                    topk.astype(mx.int32),
+                    self.scale,
+                    q_pe=q_pe,
+                    k_pe=kv_cache.values.view(q_nope.dtype),
+                    sinks=self.learnable_sink_param,
+                    left_padding=getattr(kv_cache, "left_padding", None),
+                    valid_k=packed_keys.shape[2],
+                )
+                if nax_out is not None:
+                    out = self.unembed_out(nax_out)
+                else:
+                    lat_all = mla_affine8.unpack(packed_keys, dtype=q_nope.dtype)
+                    out = self._prefill(
+                        q_nope, q_pe, lat_all, k_pe_all, topk, mask, sinks
+                    )
+            else:
+                if normed is not None:
+                    lat_all, pe_all = normed, k_pe
+                else:
+                    lat_all, pe_all = (
+                        mla_affine8.unpack(packed_keys, dtype=q_nope.dtype),
+                        k_pe_all,
+                    )
+                if length == 1:
+                    out = self._decode(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
+                elif length <= _VERIFY_ROWS:
+                    out = self._verify(q_nope, q_pe, lat_all, pe_all, topk, mask, sinks)
+                else:
+                    out = self._prefill(
+                        q_nope, q_pe, lat_all, pe_all, topk, mask, sinks
+                    )
+            if return_values:
+                return (out, gate), topk
+            return self._project_output(out, gate, apply_sigmoid=defer_gate_sigmoid), topk
         if kv_cache is not None:
             latent, k_pe = kv_cache.update_and_fetch(latent, k_pe)
 
@@ -767,7 +870,19 @@ class Attention(nn.Module):
             out = self.post_proj_norm(out)
         return out
 
-    def _exact_rows(self, q_nope, q_pe, latent, k_pe, topk, mask, kv_cache, sinks):
+    def _exact_rows(
+        self,
+        q_nope,
+        q_pe,
+        latent,
+        k_pe,
+        topk,
+        mask,
+        kv_cache,
+        sinks,
+        *,
+        use_fused_quant: bool = False,
+    ):
         """One-token decode steps for the rows of an exact verify block.
 
         ``topk`` holds each row's own selection. A sliding window takes the
@@ -775,6 +890,40 @@ class Attention(nn.Module):
         keeps a copy of its step's view and the mask decode built for it.
         """
         length = q_nope.shape[2]
+        if self.kind != "sliding" and self.kv_affine8:
+            if use_fused_quant:
+                packed_in, _ = mla_affine8.rmsnorm_pack(
+                    latent,
+                    self.kv_a_layernorm.weight,
+                    self.kv_a_layernorm.eps,
+                    emit_bf16=False,
+                )
+            else:
+                packed_in = mla_affine8.pack(latent)
+            packed_k, packed_pe = kv_cache.update_and_fetch(
+                packed_in,
+                mx.contiguous(k_pe.astype(q_nope.dtype)).view(mx.uint8),
+            )
+            pe = mx.contiguous(packed_pe).view(q_nope.dtype)
+            total = packed_k.shape[2]
+            lat_unpacked = mla_affine8.unpack(packed_k, dtype=q_nope.dtype)
+            rows = []
+            for i in range(length):
+                end = total - length + i + 1
+                row_mask = exact.row_mask(as_4d_mask(mask), i, end)
+                row_topk = topk[i] if isinstance(topk, list) else None
+                rows.append(
+                    self._decode(
+                        q_nope[:, :, i : i + 1],
+                        q_pe[:, :, i : i + 1],
+                        lat_unpacked[..., :end, :],
+                        pe[..., :end, :],
+                        row_topk,
+                        row_mask,
+                        sinks,
+                    )
+                )
+            return mx.concatenate(rows, axis=2)
         views = []
         if self.kind == "sliding":
             batched = hasattr(kv_cache, "left_padding")

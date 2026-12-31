@@ -76,6 +76,15 @@ Cache blocks written in one layout are not read in the other. Turning the
 setting on or off reloads the engine and the first request of each conversation
 recomputes its prefix.
 
+## Hy4.1 Flash
+
+Hy4.1 Flash also stores composite sparse-attention caches, so the standard
+TurboQuant/Affine4 path does not apply to it. With Affine8 selected, each
+sparse-attention layer packs its 512-wide latent vector as an 8-bit row while
+keeping the 64-wide rotary key in the model dtype. Sliding-window layers and
+the compressed indexer stay in the model dtype. Cache blocks written in one
+layout are isolated from the other by the `kv-affine8-1` revision.
+
 ## Format comparison
 
 Apple M5 Pro, 48 GiB; Qwen3.8-27B-oQ4e-mtp; 8,192 prompt tokens; 128

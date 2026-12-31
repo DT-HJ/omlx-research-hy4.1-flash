@@ -36,6 +36,7 @@ from omlx.patches.ernie5_5 import (
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
 from omlx.patches.hy_v4.config import TextConfig as HyV4TextConfig
+from omlx.patches.hy_v4.mla_affine8 import row_width as hy4_mla_row_width
 from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.patches.mistral_large5.kv_affine8 import row_width as mistral_large5_row_width
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
@@ -2176,7 +2177,10 @@ def estimate_hy4_kv_bytes_per_token(
     sparse_layers = sum(1 for kind in config.attention_kinds if kind == "sparse")
     if sparse_layers <= 0:
         return None
-    mla_bytes = (config.kv_lora_rank + config.qk_rope_head_dim) * dtype_size
+    if config.kv_affine8:
+        mla_bytes = hy4_mla_row_width(config.kv_lora_rank) + config.qk_rope_head_dim * dtype_size
+    else:
+        mla_bytes = (config.kv_lora_rank + config.qk_rope_head_dim) * dtype_size
     if config.is_flash:
         idx_dim = int(config.compressed_indexer_head_dim or config.index_head_dim)
         # keys holds raw token keys (D), values holds pooled keys at group-end slots (D).

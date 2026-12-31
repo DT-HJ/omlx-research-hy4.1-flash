@@ -84,6 +84,7 @@ class TextConfig(BaseModelConfig):
     engram_seed: int = 0
     engram_lookup_table_size: int = 120818
     attention_kinds: list = field(default_factory=list)
+    kv_affine8: bool = False
 
     @property
     def is_flash(self) -> bool:
