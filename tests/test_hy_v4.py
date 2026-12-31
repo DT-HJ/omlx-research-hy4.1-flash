@@ -2372,6 +2372,33 @@ def test_batch_mla_affine8_forward_and_extract():
     ).item()
 
 
+def test_verify_sparse_packed_int8_matches_dequantized_reference():
+    from omlx.patches.hy_v4 import mla_affine8
+    from omlx.patches.hy_v4.verify_sparse import attend, attend_packed_int8
+
+    mx.random.seed(7)
+    total, rows, heads, width = 2200, 5, 32, 2048
+    latent = mx.random.normal((1, 1, total, 512)).astype(mx.bfloat16)
+    k_pe = mx.random.normal((1, 1, total, 64)).astype(mx.bfloat16)
+    q_latent = mx.random.normal((1, heads, rows, 512)).astype(mx.bfloat16)
+    q_pe = mx.random.normal((1, heads, rows, 64)).astype(mx.bfloat16)
+    sinks = (mx.random.normal((heads,)) * 0.1).astype(mx.bfloat16)
+    packed = mla_affine8.pack(latent)
+    lat_deq = mla_affine8.unpack(packed, dtype=mx.bfloat16)
+    base = mx.arange(width, dtype=mx.int32)[None, None, None, :]
+    topk = mx.broadcast_to(
+        (base + mx.arange(rows)[:, None] * 17)[0:1], (1, 1, rows, width)
+    )
+    topk = mx.where(base % 257 == 0, total + 5, topk).astype(mx.int32)
+    scale = 256**-0.5
+
+    ref = attend(q_latent, q_pe, lat_deq, k_pe, topk, None, sinks, scale)
+    got = attend_packed_int8(q_latent, q_pe, packed, k_pe, topk, None, sinks, scale)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2).item()
+
+
 def test_rmsnorm_pack_matches_reference():
     from omlx.patches.hy_v4 import mla_affine8
 
@@ -2470,6 +2497,50 @@ def test_sparse_mla_nax_packed_batched_matches_reference():
     assert got_padded is not None
     mx.eval(got_padded)
     assert mx.array_equal(got_padded, got).item()
+
+
+def test_verify_sparse_packed_int8_batched_matches_reference():
+    from omlx.patches.hy_v4 import mla_affine8
+    from omlx.patches.hy_v4.verify_sparse import attend, attend_packed_int8
+
+    mx.random.seed(29)
+    b, total, rows, heads, width = 2, 2200, 5, 32, 2048
+    latent = mx.random.normal((b, 1, total, 512)).astype(mx.bfloat16)
+    k_pe = mx.random.normal((b, 1, total, 64)).astype(mx.bfloat16)
+    q_latent = mx.random.normal((b, heads, rows, 512)).astype(mx.bfloat16)
+    q_pe = mx.random.normal((b, heads, rows, 64)).astype(mx.bfloat16)
+    sinks = (mx.random.normal((heads,)) * 0.1).astype(mx.bfloat16)
+    packed = mla_affine8.pack(latent)
+    lat_deq = mla_affine8.unpack(packed, dtype=mx.bfloat16)
+    topk = mx.random.randint(0, total + 10, (b, 1, rows, width), dtype=mx.int32)
+    left_pad = mx.array([0, 32], dtype=mx.int32)
+    scale = 256**-0.5
+
+    got = attend_packed_int8(
+        q_latent,
+        q_pe,
+        packed,
+        k_pe,
+        topk,
+        None,
+        sinks,
+        scale,
+        left_padding=left_pad,
+    )
+    for bi, lp in enumerate((0, 32)):
+        idx_b = mx.where(topk[bi : bi + 1] < lp, total + 5, topk[bi : bi + 1])
+        ref = attend(
+            q_latent[bi : bi + 1],
+            q_pe[bi : bi + 1],
+            lat_deq[bi : bi + 1],
+            k_pe[bi : bi + 1],
+            idx_b,
+            None,
+            sinks,
+            scale,
+        )
+        mx.eval(got, ref)
+        assert mx.allclose(got[bi : bi + 1], ref, atol=2e-2, rtol=2e-2).item()
 
 
 def test_engram_prefetch_scope_and_load_hooks():
@@ -2627,6 +2698,118 @@ def test_engram_prefetch_scope_and_load_hooks():
     with patch.object(vlm_utils, "load", side_effect=_fake_load):
         engram_ssd.load("tencent/Hy4.1-flash-INT4", engram_ssd_offload=False)
     assert seen == ["tencent/Hy4.1-flash-INT4"]
+
+
+def test_affine8_exact_verify_matches_single_token_decode():
+    from mlx_lm.models.cache import CacheList, KVCache
+    from omlx.patches.hy_v4 import exact as hy4_exact
+    from omlx.patches.hy_v4 import mla_affine8
+    from omlx.patches.hy_v4.config import TextConfig
+    from omlx.patches.hy_v4.layers import Attention
+
+    apply_patch()
+    mx.random.seed(11)
+    lm = Model(ModelConfig.from_dict(_hy4_flash_small_cfg())).language_model
+    lm.configure_kv_affine8(True)
+    lm.eval()
+
+    tokens = mx.array([[(i * 11 + 5) % 128 for i in range(44)]], dtype=mx.int32)
+    c_one = lm.make_cache()
+    c_blk = lm.make_cache()
+    # Prefill and M=1 decode run with exact unarmed (matching MTP-OFF).
+    mx.eval(lm(tokens[:, :36], cache=c_one).logits)
+    mx.eval(lm(tokens[:, :36], cache=c_blk).logits)
+    one_logits = mx.concatenate(
+        [lm(tokens[:, i : i + 1], cache=c_one).logits for i in range(36, 40)],
+        axis=1,
+    )
+    # Only the multi-row verify forward arms exact (matching MTP-ON + EXACT_VERIFY).
+    hy4_exact.set_armed(True)
+    try:
+        blk_logits = lm(tokens[:, 36:40], cache=c_blk).logits
+    finally:
+        hy4_exact.set_armed(False)
+    mx.eval(one_logits, blk_logits)
+    assert mx.array_equal(one_logits, blk_logits).item()
+
+    # Also verify full-width rank=512, heads=32, topk=2048 fused rmsnorm_pack +
+    # attend_sparse_verify_int8 exact verify matches unarmed M=1 decode bit-for-bit.
+    if mx.default_device() == mx.gpu:
+        cfg = TextConfig.from_dict(
+            {
+                **_hy4_flash_small_cfg()["text_config"],
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "q_lora_rank": 64,
+                "kv_lora_rank": 512,
+                "num_attention_heads": 32,
+                "qk_nope_head_dim": 64,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 64,
+                "sparse_num_attention_heads": 32,
+                "sparse_qk_nope_head_dim": 64,
+                "sparse_qk_rope_head_dim": 64,
+                "sparse_v_head_dim": 64,
+                "index_topk": 2048,
+                "compressed_indexer_num_attention_heads": 16,
+                "compressed_indexer_head_dim": 128,
+                "layer_types": ["deepseek_sparse_attention"],
+                "mlp_layer_types": ["dense"],
+                "kv_affine8": True,
+            }
+        )
+        attn = Attention(cfg, 0)
+        attn.set_dtype(mx.bfloat16)
+        attn.eval()
+        raw_lat = mx.random.normal((1, 1, 4, 512)).astype(mx.bfloat16)
+        p_blk, _ = mla_affine8.rmsnorm_pack(
+            raw_lat, attn.kv_a_layernorm.weight, attn.kv_a_layernorm.eps
+        )
+        p_rows = mx.concatenate(
+            [
+                mla_affine8.rmsnorm_pack(
+                    raw_lat[:, :, i : i + 1],
+                    attn.kv_a_layernorm.weight,
+                    attn.kv_a_layernorm.eps,
+                )[0]
+                for i in range(4)
+            ],
+            axis=2,
+        )
+        mx.eval(p_blk, p_rows)
+        assert mx.array_equal(p_blk, p_rows).item()
+
+        k_prev = 2100
+        init_k = mla_affine8.pack(
+            mx.random.normal((1, 1, k_prev, 512)).astype(mx.bfloat16)
+        )
+        init_pe = mx.random.normal((1, 1, k_prev, 64)).astype(mx.bfloat16)
+        init_pe_u8 = mx.contiguous(init_pe).view(mx.uint8)
+        c1 = CacheList(KVCache(), KVCache())
+        c2 = CacheList(KVCache(), KVCache())
+        c1[0].update_and_fetch(init_k, init_pe_u8)
+        c2[0].update_and_fetch(mx.array(init_k), mx.array(init_pe_u8))
+        # Pre-seed indexer cache with enough tokens so total > 2048.
+        idx_k = mx.random.normal((1, 1, k_prev, cfg.compressed_indexer_head_dim)).astype(
+            mx.bfloat16
+        )
+        idx_v = mx.random.normal((1, 1, k_prev, cfg.compressed_indexer_head_dim)).astype(
+            mx.bfloat16
+        )
+        c1[1].update_and_fetch(idx_k, idx_v)
+        c2[1].update_and_fetch(mx.array(idx_k), mx.array(idx_v))
+
+        x = mx.random.normal((1, 4, cfg.hidden_size)).astype(mx.bfloat16)
+        one_outs = [attn(x[:, i : i + 1], None, cache=c1)[0] for i in range(4)]
+        one_out = mx.concatenate(one_outs, axis=1)
+        hy4_exact.set_armed(True)
+        try:
+            with hy4_exact.scope(mx.zeros((1, 4), dtype=mx.int32), [c2]):
+                blk_out, _ = attn(x, None, cache=c2)
+        finally:
+            hy4_exact.set_armed(False)
+        mx.eval(one_out, blk_out)
+        assert mx.array_equal(one_out, blk_out).item()
 
 
 def test_block_fp8_lora_exact_and_non_nax_guard():

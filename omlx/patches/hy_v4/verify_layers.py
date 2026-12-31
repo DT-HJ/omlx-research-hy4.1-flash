@@ -325,8 +325,13 @@ class LayerStack:
         if sliding:
             streams, prepared = graph(*args, q, qp, keys, values, mask, sinks)
         elif quant_kv:
-            qkeys = mla_affine8.unpack(keys, dtype=q.dtype)
-            attended = attn._verify(q, qp, qkeys, values, topk, mask, sinks)
+            if topk is not None:
+                attended = attn._attend_quant_selected(
+                    q, qp, keys, values, kv, topk, mask, sinks
+                )
+            else:
+                qkeys = mla_affine8.unpack(keys, dtype=q.dtype)
+                attended = attn._verify(q, qp, qkeys, values, topk, mask, sinks)
             streams, prepared = graph(attended, *args)
         else:
             attended = attn._verify(q, qp, keys, values, topk, mask, sinks)

@@ -39,6 +39,7 @@ from .flash import CompressedIndexer
 from .rope import TrailingRoPE, rotate
 from .verify_moe import routed_experts
 from .verify_sparse import attend as attend_sparse_verify
+from .verify_sparse import attend_packed_int8 as attend_sparse_verify_int8
 
 _ROW_CHUNK = 256
 # Up to this many query rows, attention gathers each row's own keys instead of
@@ -777,7 +778,11 @@ class Attention(nn.Module):
                 packed_k, mx.contiguous(k_pe.astype(q_nope.dtype)).view(mx.uint8)
             )
             k_pe_all = mx.contiguous(packed_pe_u8).view(q_nope.dtype)
-            if (
+            if topk is not None and length <= _VERIFY_ROWS:
+                out = self._attend_quant_selected(
+                    q_nope, q_pe, packed_keys, k_pe_all, kv_cache, topk, mask, sinks
+                )
+            elif (
                 topk is not None
                 and length > _VERIFY_ROWS
                 and self.num_heads in (32, 64)
@@ -906,23 +911,39 @@ class Attention(nn.Module):
             )
             pe = mx.contiguous(packed_pe).view(q_nope.dtype)
             total = packed_k.shape[2]
-            lat_unpacked = mla_affine8.unpack(packed_k, dtype=q_nope.dtype)
+            lat_unpacked = None
             rows = []
             for i in range(length):
                 end = total - length + i + 1
                 row_mask = exact.row_mask(as_4d_mask(mask), i, end)
                 row_topk = topk[i] if isinstance(topk, list) else None
-                rows.append(
-                    self._decode(
-                        q_nope[:, :, i : i + 1],
-                        q_pe[:, :, i : i + 1],
-                        lat_unpacked[..., :end, :],
-                        pe[..., :end, :],
-                        row_topk,
-                        row_mask,
-                        sinks,
+                if row_topk is not None:
+                    rows.append(
+                        self._attend_quant_selected(
+                            q_nope[:, :, i : i + 1],
+                            q_pe[:, :, i : i + 1],
+                            packed_k[..., :end, :],
+                            pe[..., :end, :],
+                            kv_cache,
+                            row_topk,
+                            row_mask,
+                            sinks,
+                        )
                     )
-                )
+                else:
+                    if lat_unpacked is None:
+                        lat_unpacked = mla_affine8.unpack(packed_k, dtype=q_nope.dtype)
+                    rows.append(
+                        self._decode(
+                            q_nope[:, :, i : i + 1],
+                            q_pe[:, :, i : i + 1],
+                            lat_unpacked[..., :end, :],
+                            pe[..., :end, :],
+                            None,
+                            row_mask,
+                            sinks,
+                        )
+                    )
             return mx.concatenate(rows, axis=2)
         views = []
         if self.kind == "sliding":
@@ -962,6 +983,65 @@ class Attention(nn.Module):
                 )
             )
         return mx.concatenate(rows, axis=2)
+
+    def _attend_quant_selected(
+        self, q_nope, q_pe, packed_keys, k_pe_all, kv_cache, topk, mask, sinks
+    ):
+        b, heads, length, _ = q_nope.shape
+        total = packed_keys.shape[2]
+        q_latent = self.embed_q(q_nope)
+        mask = as_4d_mask(mask)
+        if (
+            self.kind == "sparse"
+            and heads == 32
+            and topk.shape[-1] == 2048
+            and q_pe.shape[-1] == 64
+            and q_latent.shape[-1] == mla_affine8.LATENT_DIM
+            and packed_keys.dtype == mx.uint8
+            and packed_keys.shape[-1] == mla_affine8.ROW_BYTES
+            and q_latent.dtype == q_pe.dtype == k_pe_all.dtype == sinks.dtype
+            and q_latent.dtype in (mx.bfloat16, mx.float16)
+            and (length == 1 or verify_dispatch.eligible(length))
+        ):
+            packed_out = attend_sparse_verify_int8(
+                q_latent,
+                q_pe,
+                mx.contiguous(packed_keys),
+                k_pe_all,
+                topk,
+                mask,
+                sinks,
+                self.scale,
+                left_padding=getattr(kv_cache, "left_padding", None),
+            )
+            if packed_out is not None:
+                return self.unembed_out(packed_out)
+        if b > 1:
+            lat_all = mla_affine8.unpack(packed_keys, dtype=q_nope.dtype)
+            return self._verify(q_nope, q_pe, lat_all, k_pe_all, topk, mask, sinks)
+        index = topk[:, 0]
+        rows = mx.arange(total - length, total)
+        keep = (index < total) & (index <= rows[:, None])
+        safe = mx.minimum(index, total - 1)
+        if mask is not None:
+            mask = mx.broadcast_to(mask, (b, 1, length, total))
+            keep = keep & mx.take_along_axis(mask[:, 0], safe, axis=-1)
+        width = index.shape[-1]
+        flat = safe[0].reshape(length * width)
+        lat = mla_affine8.gather_unpack(packed_keys, flat, dtype=q_nope.dtype)
+        pe = mx.take(k_pe_all, flat, axis=2)
+        lat = lat.reshape(b * length, 1, width, -1)
+        pe = pe.reshape(b * length, 1, width, -1)
+        q_pe = q_pe.swapaxes(1, 2).reshape(b * length, heads, 1, -1)
+        q_latent = q_latent.swapaxes(1, 2).reshape(b * length, heads, 1, -1)
+        scores = (q_pe * self.scale) @ pe.swapaxes(-1, -2)
+        keep = keep.reshape(b * length, 1, 1, width)
+        scores = mx.where(keep, scores, masked_min(scores.dtype))
+        out = mx.fast.scaled_dot_product_attention(
+            q_latent, lat, lat, scale=self.scale, mask=scores, sinks=sinks
+        )
+        out = out.reshape(b, length, heads, -1).swapaxes(1, 2)
+        return self.unembed_out(out)
 
     def _decode(self, q_nope, q_pe, latent, k_pe, topk, mask, sinks):
         if topk is not None:
