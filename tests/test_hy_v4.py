@@ -895,7 +895,8 @@ def test_int4_release_loads(tmp_path):
     modules = dict(model.language_model.named_modules())
     for path, value in expected.items():
         m = modules[path]
-        got = mx.dequantize(m.weight, m.scales, m.biases, m.group_size, m.bits)
+        biases = m.biases if hasattr(m, "biases") else -8 * m.scales
+        got = mx.dequantize(m.weight, m.scales, biases, m.group_size, m.bits)
         assert mx.array_equal(got, value), path
         assert memoryview(m.weight).c_contiguous, path
 

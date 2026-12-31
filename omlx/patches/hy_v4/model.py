@@ -15,7 +15,7 @@ import numpy as np
 from mlx_vlm.models.base import InputEmbeddingsFeatures
 
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
-from . import block_fp8
+from . import block_fp8, moe_sym4
 from .config import ModelConfig, TextConfig, VisionConfig
 from .dfly import DFlyConfig, DFlyModel
 from .language import LanguageModel
@@ -91,7 +91,7 @@ def _fp8_scale_base(key: str) -> str | None:
     return None
 
 
-def _repack_int4_experts(weights, prefix):
+def _repack_int4_experts(weights, prefix, model=None, keep_sym4=False):
     gate_up, down = (
         [weights.pop(f"{prefix}.experts.{name}_{part}") for part in ("packed", "scale")]
         for name in ("gate_up_proj", "down_proj")
@@ -102,6 +102,17 @@ def _repack_int4_experts(weights, prefix):
         [mx.contiguous(x[:, mid:]) for x in gate_up],
         down,
     )
+    if keep_sym4 and model is not None:
+        sym4_parts = {
+            name: (codes.view(mx.uint32), scales)
+            for name, (codes, scales) in zip(_EXPERT_NAMES, parts)
+        }
+        if moe_sym4.install_sym4_experts(model, prefix, sym4_parts):
+            for name, (codes, scales) in sym4_parts.items():
+                target = f"{prefix}.switch_mlp.{name}"
+                weights[f"{target}.weight"] = codes
+                weights[f"{target}.scales"] = scales
+            return
     for name, (codes, scales) in zip(_EXPERT_NAMES, parts):
         target = f"{prefix}.switch_mlp.{name}"
         weights[f"{target}.weight"] = codes.view(mx.uint32)
@@ -109,10 +120,10 @@ def _repack_int4_experts(weights, prefix):
         weights[f"{target}.biases"] = -_INT4_ZERO_POINT * scales
 
 
-def _sanitize_experts(weights, layer, args, mxfp8):
+def _sanitize_experts(weights, layer, args, mxfp8, model=None, keep_sym4=False):
     prefix = f"model.layers.{layer}.mlp"
     if f"{prefix}.experts.gate_up_proj_packed" in weights:
-        _repack_int4_experts(weights, prefix)
+        _repack_int4_experts(weights, prefix, model=model, keep_sym4=keep_sym4)
         return
     fused = weights.pop(f"{prefix}.experts.gate_up_proj", None)
     if fused is not None:
@@ -273,8 +284,15 @@ class Model(nn.Module):
                 else:
                     weights[base] = dequantize_block_fp8(weights[base], weights.pop(key))
 
+        keep_sym4 = (
+            not experts_mxfp8
+            and isinstance(self.language_model, nn.Module)
+            and mx.default_device() == mx.gpu
+        )
         for i in range(args.num_hidden_layers):
-            _sanitize_experts(weights, i, args, experts_mxfp8)
+            _sanitize_experts(
+                weights, i, args, experts_mxfp8, model=self, keep_sym4=keep_sym4
+            )
             _split_kv_b(weights, i, args)
         self._sanitize_dfly(weights, args)
 

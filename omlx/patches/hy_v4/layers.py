@@ -23,7 +23,7 @@ from ...oqh.modules import exact_rows as oqh_exact_rows
 from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4.switch_layers import SwitchGLU, _sort_threshold
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
-from . import exact, indexing, swa_nax, verify_dispatch
+from . import exact, indexing, moe_sym4, swa_nax, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
 from .flash import CompressedIndexer
@@ -346,12 +346,21 @@ class MoE(nn.Module):
             y = self._exact_experts(routed, inds, weights)
         else:
             y = None
-            if verify_dispatch.eligible(routed.shape[0]):
-                activation = getattr(self.switch_mlp, "activation", None)
-                if type(activation) is ClampedSwiGLU and activation.limit is not None:
-                    y = routed_experts(
-                        self.switch_mlp, routed, inds, weights, activation.limit
+            activation = getattr(self.switch_mlp, "activation", None)
+            limit = activation.limit if type(activation) is ClampedSwiGLU else None
+            if moe_sym4.is_sym4_switch(self.switch_mlp):
+                if routed.shape[0] <= 8 and limit is not None:
+                    y = moe_sym4.routed_experts_sym4(
+                        self.switch_mlp, routed, inds, weights, limit
                     )
+                elif routed.shape[0] > 8:
+                    y = moe_sym4.prefill_experts_sym4(
+                        self.switch_mlp, routed, inds, weights, limit
+                    )
+            elif verify_dispatch.eligible(routed.shape[0]) and limit is not None:
+                y = routed_experts(
+                    self.switch_mlp, routed, inds, weights, limit
+                )
             if y is None:
                 y = self.switch_mlp(routed, inds, scores=weights, weighted_sum=True)
             if y.ndim == routed.ndim + 1:
@@ -372,6 +381,26 @@ class MoE(nn.Module):
         switch = self.switch_mlp
         if isinstance(switch, TrellisExperts):
             return switch(routed, inds, scores=weights, weighted_sum=True)
+        activation = getattr(switch, "activation", None)
+        limit = activation.limit if type(activation) is ClampedSwiGLU else None
+        if moe_sym4.is_sym4_switch(switch) and limit is not None:
+            parts = []
+            for i in range(0, routed.shape[0], 8):
+                chunk = moe_sym4.routed_experts_sym4(
+                    switch,
+                    routed[i : i + 8],
+                    inds[i : i + 8],
+                    weights[i : i + 8],
+                    limit,
+                    exact=True,
+                )
+                if chunk is None:
+                    parts = None
+                    break
+                parts.append(chunk)
+            if parts is not None:
+                y = mx.concatenate(parts) if len(parts) > 1 else parts[0]
+                return (y * weights[..., None].astype(y.dtype)).sum(axis=-2)
         k = inds.shape[-1]
         if hasattr(switch, "oqh_experts"):
             with oqh_exact_rows():
