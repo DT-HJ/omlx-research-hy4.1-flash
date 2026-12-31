@@ -99,13 +99,24 @@ def linear(module, x: mx.array) -> mx.array:
     """``module(x)``, with decode's bits per row inside a block.
 
     Unquantized layers run row by row; MXFP8 layers take the weight-once
-    kernel; other quantized layers take the row-exact kernels armed with the
-    block.
+    kernel; BlockFP8 layers run the uniform uint4 QMV kernel; other quantized
+    layers take the row-exact kernels armed with the block.
     """
     if not block(x):
         return module(x)
     if isinstance(module, nn.Linear):
         return _dense_rows(module, x)
+    exact_fn = getattr(module, "exact_linear", None)
+    if callable(exact_fn):
+        out = exact_fn(x)
+        return rowwise(module, x) if out is None else out
+    base = getattr(module, "base", None)
+    add_delta = getattr(module, "add_delta", None)
+    if base is not None and callable(add_delta):
+        base_exact = getattr(base, "exact_linear", None)
+        if callable(base_exact):
+            y = base_exact(x)
+            return add_delta(x, rowwise(base, x) if y is None else y)
     if getattr(module, "mode", None) == "mxfp8":
         out = _mxfp8_rows(module, x)
         if out is not None:

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+
+import mlx.core as mx
 
 from ..deepseek_v41.residency import header_with_offset
 from ..deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
@@ -119,13 +122,12 @@ _current_load: ContextVar[_Load | None] = ContextVar(
     "hy4_engram_ssd_load", default=None
 )
 _hook_lock = Lock()
-_hooks_installed = False
 
 
 def open_embedding(layer):
     """Called by the Hy4 model constructor before allocating resident weights."""
     state = _current_load.get()
-    if state is None:
+    if state is None or state.plan is None:
         return None
     table = state.plan.tables[layer]
     reader = DiskEngramEmbedding(
@@ -141,27 +143,73 @@ def open_embedding(layer):
     return reader
 
 
-def _install_load_hooks(vlm_utils):
-    """Drop the tables from mlx-vlm's normal load so they are never read."""
-    global _hooks_installed
+@contextmanager
+def _scoped_load_hooks(vlm_utils):
+    """Temporarily hook mlx-vlm's loader during a Hy4 load and restore on exit."""
     with _hook_lock:
-        if _hooks_installed:
-            return
         read = vlm_utils._load_safetensors
         load_weights = vlm_utils.load_model_weights
+        transform_quantized = vlm_utils.transform_quantized_weights
 
         def read_shard(path):
             state = _current_load.get()
-            skipped = state.plan.skipped.get(Path(path).resolve()) if state else None
+            plan = state.plan if state is not None else None
+            skipped = plan.skipped.get(Path(path).resolve()) if plan is not None else None
             if not skipped:
                 return read(path)
             return {k: v for k, v in read(path).items() if k not in skipped}
 
+        def transform_hy4_weights(weights, quantization_config):
+            state = _current_load.get()
+            if state is None:
+                return transform_quantized(weights, quantization_config)
+            if (
+                not isinstance(quantization_config, dict)
+                or quantization_config.get("quant_method") != "compressed-tensors"
+                or quantization_config.get("format")
+                not in {"mixed-precision", "float-quantized"}
+            ):
+                return transform_quantized(weights, quantization_config)
+            raw_fp8: dict[str, tuple[mx.array, mx.array]] = {}
+            packed = {
+                k[: -len(".weight_packed")]
+                for k in weights
+                if k.endswith(".weight_packed")
+            }
+            for key in [k for k in weights if k.endswith(".weight_scale")]:
+                prefix = key[: -len(".weight_scale")]
+                if prefix in packed:
+                    continue
+                if prefix == "model.dfly_layers.lm_head":
+                    weights.pop(key, None)
+                    weights.pop(f"{prefix}.weight", None)
+                    continue
+                w_key = f"{prefix}.weight"
+                w_arr = weights.get(w_key)
+                s_arr = weights.get(key)
+                if (
+                    w_arr is not None
+                    and s_arr is not None
+                    and w_arr.dtype == mx.uint8
+                    and w_arr.ndim == 2
+                    and s_arr.ndim == 2
+                    and w_arr.shape[0] % 128 == 0
+                    and w_arr.shape[1] % 128 == 0
+                    and s_arr.shape == (w_arr.shape[0] // 128, w_arr.shape[1] // 128)
+                ):
+                    raw_fp8[prefix] = (weights.pop(w_key), weights.pop(key))
+            new_weights, quant = transform_quantized(weights, quantization_config)
+            for prefix, (w_arr, s_arr) in raw_fp8.items():
+                new_weights[f"{prefix}.weight"] = w_arr
+                new_weights[f"{prefix}.weight_scale"] = s_arr
+            return new_weights, quant
+
         def load_model_weights(model, config, weights, model_path, **kwargs):
             state = _current_load.get()
-            if state is not None and Path(model_path).resolve() == state.plan.path:
+            plan = state.plan if state is not None else None
+            if plan is not None and Path(model_path).resolve() == plan.path:
                 prefixes = set()
-                for table in state.plan.tables.values():
+                for table in plan.tables.values():
                     bare = table.weight_key.removesuffix(".weight")
                     bare = bare.removeprefix("language_model.")
                     prefixes.update((bare, f"language_model.{bare}"))
@@ -174,36 +222,52 @@ def _install_load_hooks(vlm_utils):
             return load_weights(model, config, weights, model_path, **kwargs)
 
         vlm_utils._load_safetensors = read_shard
+        vlm_utils.transform_quantized_weights = transform_hy4_weights
         vlm_utils.load_model_weights = load_model_weights
-        _hooks_installed = True
+        try:
+            yield
+        finally:
+            vlm_utils._load_safetensors = read
+            vlm_utils.transform_quantized_weights = transform_quantized
+            vlm_utils.load_model_weights = load_weights
 
 
-def load(model_path, *, trust_remote_code=False, lazy=False):
-    """Load Hy4 Flash with its Engram tables read from SSD."""
+def load(
+    model_path,
+    *,
+    trust_remote_code=False,
+    lazy=False,
+    engram_ssd_offload: bool = True,
+):
+    """Load Hy4 Flash, optionally reading its Engram tables from SSD."""
     from mlx_vlm import utils
 
-    state = _Load(plan_engram_ssd(model_path))
-    _install_load_hooks(utils)
+    raw_path = Path(model_path)
+    load_target = raw_path.resolve() if raw_path.exists() else model_path
+    plan = plan_engram_ssd(load_target) if engram_ssd_offload else None
+    state = _Load(plan)
     token = _current_load.set(state)
     try:
-        model, processor = utils.load(
-            state.plan.path, trust_remote_code=trust_remote_code, lazy=lazy
-        )
-        if state.readers.keys() != state.plan.tables.keys():
+        with _scoped_load_hooks(utils):
+            model, processor = utils.load(
+                load_target, trust_remote_code=trust_remote_code, lazy=lazy
+            )
+        if plan is not None and state.readers.keys() != plan.tables.keys():
             raise ValueError("Hy4 SSD load did not attach every Engram table")
     except BaseException:
         state.close()
         raise
     finally:
         _current_load.reset(token)
-    state.prefetch = EngramPrefetch()
-    state.next_prefetch = EngramPrefetch()
-    model.language_model.model._engram_prefetch = state.prefetch
-    model.language_model.model._engram_next_prefetch = state.next_prefetch
-    model._omlx_engram_ssd = state
-    logger.info(
-        "Hy4 Engram SSD offload: %d tables, %.2f GiB",
-        len(state.readers),
-        state.plan.table_bytes / 1024**3,
-    )
+    if plan is not None:
+        state.prefetch = EngramPrefetch()
+        state.next_prefetch = EngramPrefetch()
+        model.language_model.model._engram_prefetch = state.prefetch
+        model.language_model.model._engram_next_prefetch = state.next_prefetch
+        model._omlx_engram_ssd = state
+        logger.info(
+            "Hy4 Engram SSD offload: %d tables, %.2f GiB",
+            len(state.readers),
+            plan.table_bytes / 1024**3,
+        )
     return model, processor
