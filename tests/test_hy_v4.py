@@ -2371,11 +2371,13 @@ def test_engram_prefetch_scope_and_load_hooks():
         patch("omlx.custom_kernels.quant_matmul.fast.oq_a8_available", return_value=True),
         patch("omlx.patches.hy_v4.a8.is_nax_available", return_value=True),
         patch("omlx.patches.hy_v4.w8a8.available", return_value=True),
+        patch("omlx.patches.hy_v4.moe_sym4.w4a8_available", return_value=True),
     ):
         assert hy4_a8.tag(holder_oq, 64) == 0
         holder_on = _Holder()
-        assert hy4_a8.tag(holder_on, 64) == 1
+        assert hy4_a8.tag(holder_on, 64) == 2
         assert holder_on.lin.use_w8a8 is True and holder_on.lin.a8_min_tokens == 64
+        assert holder_on.sw.use_w4a8 is True and holder_on.sw.a8_min_tokens == 64
         assert "a8-prefill-1" in (numerics_revision_for_model(holder_on) or "")
 
     seen = []

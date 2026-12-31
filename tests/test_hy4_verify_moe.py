@@ -224,6 +224,7 @@ def test_sym4_decode_and_verify_parity(rows: int):
 
 
 def test_sym4_prefill_a16_and_w4a8():
+    from omlx.custom_kernels.nax import is_nax_available
     from omlx.patches.hy_v4 import moe_sym4
 
     if mx.default_device() != mx.gpu:
@@ -251,6 +252,15 @@ def test_sym4_prefill_a16_and_w4a8():
             mx.max(mx.abs(y_ref.astype(mx.float32) - y_a16.astype(mx.float32))).item()
             < 1e-3
         )
+
+        if is_nax_available():
+            for proj in sym.projections():
+                proj.use_w4a8 = True
+                proj.a8_min_tokens = 16
+            y_w4a8 = moe_sym4.prefill_experts_sym4(sym, x, inds, scores, 10.0)
+            assert y_w4a8 is not None
+            mx.eval(y_w4a8)
+            assert _sym4_cos(y_ref, y_w4a8) > 0.999
 
 
 def test_sym4_sanitize_drops_biases_and_compiles(monkeypatch):
@@ -326,3 +336,33 @@ def test_sym4_sanitize_drops_biases_and_compiles(monkeypatch):
     assert out.shape == sample.shape
 
 
+def test_sym4_w4a8_per_instance_isolation_and_unseen_rows():
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.hy_v4 import moe_sym4
+
+    if mx.default_device() != mx.gpu or not is_nax_available():
+        pytest.skip("M5 NAX GPU required")
+    num_experts, k, n, top_k = 32, 512, 512, 16
+    ref, sym_on = _build_sym4_switches(num_experts, k, n)
+    _, sym_off = _build_sym4_switches(num_experts, k, n)
+    for proj in sym_on.projections():
+        proj.use_w4a8 = True
+    for proj in sym_off.projections():
+        proj.use_w4a8 = False
+    mx.random.seed(505)
+    x = (mx.random.normal((137, k)) * 0.5).astype(mx.bfloat16)
+    logits = mx.random.normal((137, num_experts))
+    inds = mx.argpartition(-logits, kth=top_k - 1, axis=-1)[:, :top_k]
+    scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1).astype(
+        mx.float32
+    )
+    y_ref = ref(x, inds, scores=scores, weighted_sum=True)
+    y_on = moe_sym4.prefill_experts_sym4(sym_on, x, inds, scores, 10.0)
+    y_off = moe_sym4.prefill_experts_sym4(sym_off, x, inds, scores, 10.0)
+    assert y_on is not None and y_off is not None
+    mx.eval(y_ref, y_on, y_off)
+    assert _sym4_cos(y_ref, y_on) > 0.999
+    assert (
+        mx.max(mx.abs(y_ref.astype(mx.float32) - y_off.astype(mx.float32))).item()
+        < 1e-3
+    )

@@ -484,6 +484,7 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
         or hasattr(module, "_omlx_a8_plan")
         or hasattr(module, "_omlx_minimax_a8_min_tokens")
         or hasattr(module, "_omlx_ml5_a8")
+        or bool(getattr(module, "use_w4a8", False))
         or bool(getattr(module, "use_w8a8", False))
         or (
             type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
