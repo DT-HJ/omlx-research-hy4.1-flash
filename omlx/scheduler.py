@@ -558,6 +558,7 @@ try:
     from .memory_monitor import (
         MemoryMonitor,
         collect_kv_layer_specs,
+        estimate_hy4_kv_bytes_per_token,
         estimate_mistral_large5_kv_bytes_per_token,
         estimate_mla_kv_bytes_per_token,
         estimate_qwen4_exp_kv_bytes_per_token,
@@ -571,6 +572,7 @@ except ImportError:
     BoundarySnapshotSSDStore = None
     MemoryMonitor = None
     collect_kv_layer_specs = None
+    estimate_hy4_kv_bytes_per_token = None
     estimate_mistral_large5_kv_bytes_per_token = None
     estimate_mla_kv_bytes_per_token = None
     estimate_qwen4_exp_kv_bytes_per_token = None
@@ -18139,6 +18141,13 @@ class Scheduler:
                     cache_list_for_tq,
                     base_dtype_size,
                     kv_dtype_size=qsa_kv_dtype_size,
+                )
+            if (
+                kv_bytes_per_token is None
+                and estimate_hy4_kv_bytes_per_token is not None
+            ):
+                kv_bytes_per_token = estimate_hy4_kv_bytes_per_token(
+                    config, base_dtype_size
                 )
             if (
                 kv_bytes_per_token is None

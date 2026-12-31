@@ -1747,3 +1747,250 @@ def test_refine_slots_releases_engram_embedding_before_writer():
         {"skipped_layers": 0},
     )
     assert seen_sizes == [0]
+
+
+def _hy4_flash_small_cfg():
+    return {
+        "model_type": "hy_v4_flash",
+        "text_config": {
+            "model_type": "hy_v4_flash",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 32,
+            "routed_expert_hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "swa_num_attention_heads": 4,
+            "q_lora_rank": 32,
+            "kv_lora_rank": 32,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "swa_qk_nope_head_dim": 16,
+            "swa_qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "swa_v_head_dim": 16,
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "hc_mult": 2,
+            "sliding_window": 64,
+            "index_topk": 16,
+            "compressed_indexer_compress_ratio": 4,
+            "compressed_indexer_num_attention_heads": 4,
+            "compressed_indexer_head_dim": 16,
+            "engram_layer_ids": [],
+            "layer_types": [
+                "deepseek_sparse_attention",
+                "deepseek_sparse_attention",
+                "sliding_attention",
+                "sliding_attention",
+            ],
+            "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+        },
+    }
+
+
+def test_packed_indexer_matches_uncached_full_forward_and_trim():
+    from mlx_lm.models.cache import CacheList, KVCache
+
+    apply_patch()
+    mx.random.seed(1)
+    lm = Model(ModelConfig.from_dict(_hy4_flash_small_cfg())).language_model
+    lm.eval()
+
+    tokens = mx.array([[(i * 7 + 3) % 128 for i in range(41)]], dtype=mx.int32)
+    ref_full = lm(tokens[:, :37]).logits
+
+    cache = lm.make_cache()
+    assert isinstance(cache[0], CacheList)
+    assert len(cache[0].caches) == 2
+    assert isinstance(cache[0].caches[0], KVCache)
+    assert isinstance(cache[0].caches[1], KVCache)
+
+    p0 = lm(tokens[:, :17], cache=cache).logits
+    p1 = lm(tokens[:, 17:34], cache=cache).logits
+    dec = [lm(tokens[:, i : i + 1], cache=cache).logits for i in range(34, 37)]
+    got = mx.concatenate([p0, p1, *dec], axis=1)
+    mx.eval(ref_full, got)
+    assert mx.allclose(got, ref_full, atol=1e-2, rtol=1e-2).item()
+
+    g_kv = cache[0].caches[1]
+    assert g_kv.offset == 37
+    assert g_kv.keys.shape[-1] == 16
+    assert g_kv.values.shape[-1] == 16
+
+    assert lm.mtp_partial_rollback(cache, 0, 3) is True
+    assert g_kv.offset == 34
+    dec_re = [lm(tokens[:, i : i + 1], cache=cache).logits for i in range(34, 37)]
+    mx.eval(dec_re)
+    for a, b in zip(dec, dec_re):
+        assert mx.array_equal(a, b).item()
+
+
+def test_packed_indexer_batched_left_and_right_padding_matches_single():
+    from mlx_lm.models.cache import BatchKVCache
+
+    apply_patch()
+    mx.random.seed(5)
+    lm = Model(ModelConfig.from_dict(_hy4_flash_small_cfg())).language_model
+    lm.eval()
+
+    seq_a = mx.array([[(i * 5 + 1) % 128 for i in range(35)]], dtype=mx.int32)
+    seq_b = mx.array([[(i * 9 + 2) % 128 for i in range(27)]], dtype=mx.int32)
+    pa, pb = 29, 21
+
+    ca, cb = lm.make_cache(), lm.make_cache()
+    mx.eval(lm(seq_a[:, :pa], cache=ca).logits)
+    mx.eval(lm(seq_b[:, :pb], cache=cb).logits)
+
+    merged = [a.merge([a, b]) for a, b in zip(ca, cb)]
+    assert isinstance(merged[0].caches[1], BatchKVCache)
+
+    ref_a, ref_b = lm.make_cache(), lm.make_cache()
+    mx.eval(lm(seq_a[:, :pa], cache=ref_a).logits)
+    mx.eval(lm(seq_b[:, :pb], cache=ref_b).logits)
+
+    for step in range(5):
+        nxt = mx.array(
+            [[int(seq_a[0, pa + step].item())], [int(seq_b[0, pb + step].item())]],
+            dtype=mx.int32,
+        )
+        got = lm(nxt, cache=merged).logits
+        ra = lm(seq_a[:, pa + step : pa + step + 1], cache=ref_a).logits
+        rb = lm(seq_b[:, pb + step : pb + step + 1], cache=ref_b).logits
+        mx.eval(got, ra, rb)
+        assert mx.allclose(got[0], ra[0], atol=2e-2, rtol=2e-2).item()
+        assert mx.allclose(got[1], rb[0], atol=2e-2, rtol=2e-2).item()
+
+    batch_cache = [c.merge([c, c2]) for c, c2 in zip(lm.make_cache(), lm.make_cache())]
+    rp = [0, 5]
+    for c in batch_cache:
+        c.prepare(lengths=[24, 19], right_padding=rp)
+    padded_in = mx.concatenate(
+        [
+            seq_a[:, :24],
+            mx.concatenate([seq_b[:, :19], mx.zeros((1, 5), dtype=mx.int32)], axis=1),
+        ],
+        axis=0,
+    )
+    mx.eval(lm(padded_in, cache=batch_cache).logits)
+    for c in batch_cache:
+        c.finalize()
+
+    ref_a2, ref_b2 = lm.make_cache(), lm.make_cache()
+    mx.eval(lm(seq_a[:, :24], cache=ref_a2).logits)
+    mx.eval(lm(seq_b[:, :19], cache=ref_b2).logits)
+    for step in range(4):
+        nxt = mx.array(
+            [[int(seq_a[0, 24 + step].item())], [int(seq_b[0, 19 + step].item())]],
+            dtype=mx.int32,
+        )
+        got = lm(nxt, cache=batch_cache).logits
+        ra = lm(seq_a[:, 24 + step : 24 + step + 1], cache=ref_a2).logits
+        rb = lm(seq_b[:, 19 + step : 19 + step + 1], cache=ref_b2).logits
+        mx.eval(got, ra, rb)
+        assert mx.allclose(got[0], ra[0], atol=2e-2, rtol=2e-2).item()
+        assert mx.allclose(got[1], rb[0], atol=2e-2, rtol=2e-2).item()
+
+
+def test_packed_indexer_cachelist_blocks_are_fully_sliceable_in_prefix_cache(tmp_path):
+    from unittest.mock import MagicMock
+
+    from mlx_lm.models.cache import CacheList, KVCache
+
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.cache.type_registry import CacheTypeRegistry
+
+    apply_patch()
+    block_size = 16
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "ssd_cache",
+        max_size_bytes=64 * 1024 * 1024,
+        hot_cache_max_bytes=16 * 1024 * 1024,
+        hot_cache_only=True,
+        expected_model_name="test-hy4",
+    )
+    paged = PagedCacheManager(
+        block_size=block_size,
+        max_blocks=32,
+        model_name="test-hy4",
+        initial_blocks=32,
+    )
+    model = MagicMock()
+    model.layers = [MagicMock()]
+    model.args.num_hidden_layers = 1
+    pc = BlockAwarePrefixCache(
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    try:
+        for use_int8 in (False,):
+            full_len = 52
+            hit_len = 48
+            kv = KVCache()
+            lat_in = mx.repeat(
+                mx.arange(full_len, dtype=mx.float32).reshape(1, 1, full_len, 1),
+                16,
+                axis=-1,
+            ).astype(mx.bfloat16)
+            pe_in = mx.zeros((1, 1, full_len, 8), dtype=mx.bfloat16)
+            kv.update_and_fetch(lat_in, pe_in)
+
+            g_kv = KVCache()
+            g_kv.update_and_fetch(
+                mx.repeat(
+                    mx.arange(full_len, dtype=mx.float32).reshape(1, 1, full_len, 1),
+                    4,
+                    axis=-1,
+                ).astype(mx.bfloat16),
+                mx.repeat(
+                    mx.arange(full_len, dtype=mx.float32).reshape(1, 1, full_len, 1),
+                    16,
+                    axis=-1,
+                ).astype(mx.bfloat16),
+            )
+            hist = KVCache()
+            hist.update_and_fetch(
+                mx.arange(full_len, dtype=mx.int32).reshape(1, 1, full_len, 1),
+                mx.zeros((1, 1, full_len, 3), dtype=mx.int32),
+            )
+
+            cl_handler = CacheTypeRegistry.get_handler_by_class_name("CacheList")
+            sd = cl_handler.extract_state(CacheList(kv, g_kv, hist))
+            extracted = [
+                {
+                    "state": list(sd["sub_states"]),
+                    "meta_state": (
+                        list(sd["sub_class_names"]),
+                        list(sd["sub_meta_states"]),
+                    ),
+                    "class_name": "CacheList",
+                    "cache_type": "CacheList",
+                }
+            ]
+
+            seed_tokens = [100 + (1000 if use_int8 else 0) + i for i in range(full_len)]
+            query_tokens = seed_tokens[:hit_len] + [999, 998, 997, 996]
+            pc.store_cache(f"seed_{int(use_int8)}", seed_tokens, extracted)
+            bt, rem = pc.fetch_cache(f"query_{int(use_int8)}", query_tokens)
+            assert bt is not None and bt.num_tokens == hit_len and len(rem) == 4
+            restored = pc.reconstruct_cache(bt)
+            assert restored is not None
+            r_kv, r_g, r_hist = restored[0].caches
+            assert r_kv.offset == hit_len
+            assert r_g.offset == hit_len
+            assert r_hist.offset == hit_len
+            assert mx.array_equal(
+                r_g.keys[0, 0, :, 0],
+                mx.arange(hit_len, dtype=mx.float32).astype(mx.bfloat16),
+            ).item()
+            assert mx.array_equal(
+                r_g.values[0, 0, :, 0],
+                mx.arange(hit_len, dtype=mx.float32).astype(mx.bfloat16),
+            ).item()
+    finally:
+        ssd.close()

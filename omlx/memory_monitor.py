@@ -35,6 +35,7 @@ from omlx.patches.ernie5_5 import (
     sparse_prefill_available as ernie55_sparse_prefill_available,
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
+from omlx.patches.hy_v4.config import TextConfig as HyV4TextConfig
 from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.patches.mistral_large5.kv_affine8 import row_width as mistral_large5_row_width
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
@@ -2166,6 +2167,35 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     return float(qsa_layers * per_layer)
 
 
+def estimate_hy4_kv_bytes_per_token(
+    config: object, dtype_size: float
+) -> float | None:
+    """Price Hy4 / Hy4-flash sparse MLA K/V, packed indexer groups, and Engram history."""
+    if not isinstance(config, HyV4TextConfig):
+        return None
+    sparse_layers = sum(1 for kind in config.attention_kinds if kind == "sparse")
+    if sparse_layers <= 0:
+        return None
+    mla_bytes = (config.kv_lora_rank + config.qk_rope_head_dim) * dtype_size
+    if config.is_flash:
+        idx_dim = int(config.compressed_indexer_head_dim or config.index_head_dim)
+        # keys holds raw token keys (D), values holds pooled keys at group-end slots (D).
+        idx_bytes = 2 * idx_dim * dtype_size
+        total = sparse_layers * (mla_bytes + idx_bytes)
+        if config.engram_layer_ids:
+            # Layer 0 Engram token-id (1 int32) + M-RoPE plane history (3 int32).
+            total += 4 * 4
+        return float(total)
+    full_indexers = sum(
+        1
+        for kind, idx_type in zip(config.attention_kinds, config.indexer_types)
+        if kind == "sparse" and idx_type == "full"
+    )
+    return float(
+        sparse_layers * mla_bytes + full_indexers * config.index_head_dim * dtype_size
+    )
+
+
 def estimate_mistral_large5_kv_bytes_per_token(
     config: object, dtype_size: float
 ) -> float | None:
@@ -2380,9 +2410,11 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
             except Exception:
                 pass
 
-        kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
-            config, cache_list, dtype_size
-        ) or estimate_mla_kv_bytes_per_token(config, cache_list, dtype_size)
+        kv_bytes_per_token = (
+            estimate_qwen4_exp_kv_bytes_per_token(config, cache_list, dtype_size)
+            or estimate_hy4_kv_bytes_per_token(config, dtype_size)
+            or estimate_mla_kv_bytes_per_token(config, cache_list, dtype_size)
+        )
 
         # Truthiness alone isn't enough — MagicMock proxies leaking through the
         # descent (test scaffolds that don't fully spec ``model.config``) are

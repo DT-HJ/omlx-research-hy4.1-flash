@@ -161,6 +161,98 @@ def _nax_scores(q, keys, weights, causal):
     return out[None, None]
 
 
+_COMPRESSED_SCORE_CHUNK = 512
+
+
+def select_compressed_nax(
+    q: mx.array,
+    groups: mx.array,
+    weights: mx.array,
+    before_slot: int | list[int],
+    valid_groups: int | list[int],
+    ratio: int,
+    k: int,
+) -> tuple[mx.array, mx.array] | None:
+    """Chunked NAX scoring + top-k for ``CompressedIndexer`` (``B >= 1``).
+
+    Folds the group-visibility mask ``(p + 1) * ratio - 1 <= before_slot - 1 + s``
+    and ``p < valid_groups`` directly into ``indexer_scores_nax`` and runs
+    ``dsa_topk_indices`` per bounded row tile so neither the full ``[B, L, P]``
+    score tensor nor repeated ``mx.where`` copies are materialized.
+    """
+    b, heads, length, dim = q.shape
+    count = int(groups.shape[1])
+    if (
+        b <= 0
+        or length < _MIN_ROWS
+        or dim != _DIM
+        or count < k
+        or k not in NATIVE_TOPK
+        or q.dtype != mx.bfloat16
+        or not available()
+        or not nax_indexer_available()
+        or not _supports_heads(heads, q.dtype)
+    ):
+        return None
+    before_list = (
+        [int(before_slot)] * b
+        if isinstance(before_slot, int)
+        else [int(v) for v in before_slot]
+    )
+    valid_list = (
+        [int(valid_groups)] * b
+        if isinstance(valid_groups, int)
+        else [int(v) for v in valid_groups]
+    )
+    step = min(_COMPRESSED_SCORE_CHUNK, max_rows_per_call(count))
+    keep = k - 1
+    batch_chosen = []
+    batch_picked = []
+    for bi in range(b):
+        rows = q[bi].swapaxes(0, 1)
+        pool = groups[bi]
+        if pool.dtype != mx.bfloat16:
+            pool = pool.astype(mx.bfloat16)
+        pool = mx.contiguous(pool)
+        w = weights[bi].astype(mx.bfloat16)
+        chosen_parts = []
+        picked_parts = []
+        before_adj = before_list[bi] - 1
+        valid_g = valid_list[bi]
+        for lo in range(0, length, step):
+            hi = min(length, lo + step)
+            part = indexer_scores_nax(
+                mx.contiguous(rows[lo:hi]),
+                pool,
+                mx.contiguous(w[lo:hi]),
+                before_adj + lo,
+                valid_g,
+                int(ratio),
+            )
+            if part is None:
+                return None
+            chosen_c = index_fast.dsa_topk_indices(part[None, None], k).astype(mx.int32)
+            picked_c = mx.take_along_axis(part[None, None], chosen_c, axis=-1)[:, 0]
+            chosen_parts.append(chosen_c[:, 0])
+            picked_parts.append(picked_c)
+        chosen_b = (
+            chosen_parts[0]
+            if len(chosen_parts) == 1
+            else mx.concatenate(chosen_parts, axis=1)
+        )
+        picked_b = (
+            picked_parts[0]
+            if len(picked_parts) == 1
+            else mx.concatenate(picked_parts, axis=1)
+        )
+        best = mx.argpartition(-picked_b, kth=keep - 1, axis=-1)[..., :keep]
+        batch_chosen.append(mx.take_along_axis(chosen_b, best, axis=-1))
+        batch_picked.append(mx.take_along_axis(picked_b, best, axis=-1))
+    chosen = batch_chosen[0] if b == 1 else mx.concatenate(batch_chosen, axis=0)
+    picked = batch_picked[0] if b == 1 else mx.concatenate(batch_picked, axis=0)
+    return chosen, picked > _NAX_MASKED
+
+
 def decode_rows_ready(heads: int, keys: int, dtype) -> bool:
     """Whether one-row selections over ``keys`` keys run the decode kernel."""
     return (

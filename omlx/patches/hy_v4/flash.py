@@ -98,7 +98,43 @@ class CompressedIndexer(nn.Module):
             )
         return history[:, :, slot]
 
-    def _encode(self, tokens, cache, start, slots, positions=None):
+    def _encode_closed(self, tokens, prior_tokens, start, length, positions=None):
+        """Pool only groups closed by ``tokens`` into contiguous [1, G, D]."""
+        r = self.ratio
+        n_closed = (start + length) // r - start // r
+        if n_closed <= 0:
+            return None
+        b = tokens.shape[0]
+        parts = [] if prior_tokens is None else [prior_tokens]
+        seq = mx.concatenate(parts + [tokens], axis=1).astype(mx.float32)
+        span = seq[:, : n_closed * r, :].reshape(b, n_closed, r, tokens.shape[-1])
+        v = span @ self.key_value_projection.weight.astype(mx.float32).T
+        g = span @ self.key_gate_projection.weight.astype(mx.float32).T
+        ape = self.intra_group_ape.astype(mx.float32)
+        pooled = (v * mx.softmax(g + ape, axis=2, precise=True)).sum(axis=2)
+        pooled = self.key_norm(pooled).astype(tokens.dtype)
+        first_end = (start // r) * r + (r - 1)
+        end_slots = first_end + r * mx.arange(n_closed)[None]
+        if positions is None:
+            pooled = rope_at(
+                pooled, end_slots - (r - 1), self.rope_dims, self.rope_base
+            )
+        else:
+            starts = mx.maximum(end_slots - (r - 1), 0)
+            if positions.history is None:
+                if positions.general:
+                    raise ValueError("Image input needs the slot position history")
+                planes = mx.broadcast_to(
+                    positions.offset[None, :, None] + starts[None] - start,
+                    (3, positions.offset.shape[0], n_closed),
+                )
+            else:
+                planes = positions.history[:, :, starts[0]]
+            cos, sin = positions.tables_of(planes, self.rope_base, self.rope_dims)
+            pooled = rotate_pairs(pooled, cos, sin, self.rope_dims)
+        return pooled
+
+    def _encode(self, tokens, prior_buf, start, slots, positions=None):
         """Pooled key of every group that ends at one of the new slots.
 
         Each new slot pools the ``ratio`` token keys ending at it; only slots
@@ -106,13 +142,9 @@ class CompressedIndexer(nn.Module):
         """
         b, length, d = tokens.shape
         r = self.ratio
-        prior = min(r - 1, start)
-        parts = []
-        if prior < r - 1:
-            parts.append(mx.zeros((b, r - 1 - prior, d), dtype=tokens.dtype))
-        if prior:
-            parts.append(cache.keys[:, 0, start - prior : start])
-        seq = mx.concatenate(parts + [tokens], axis=1).astype(mx.float32)
+        if prior_buf is None:
+            prior_buf = mx.zeros((b, r - 1, d), dtype=tokens.dtype)
+        seq = mx.concatenate([prior_buf, tokens], axis=1).astype(mx.float32)
         values = seq @ self.key_value_projection.weight.astype(mx.float32).T
         gates = seq @ self.key_gate_projection.weight.astype(mx.float32).T
         ape = self.intra_group_ape.astype(mx.float32)
@@ -145,23 +177,54 @@ class CompressedIndexer(nn.Module):
                 for i in range(x.shape[1])
             ]
         b, length, _ = x.shape
+        r = self.ratio
+        d = self.head_dim
         start, left = cache_layout(cache, b)
         slots = start + mx.arange(length)[None] - left[:, None]
-        q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
+        q = self.query_projection(qr).reshape(b, length, self.n_heads, d)
         tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
-        pooled = self._encode(tokens, cache, start, slots, positions)
+        has_left = cache is not None and getattr(cache, "left_padding", None) is not None
+        if not has_left and length >= r:
+            prior = start % r
+            prior_tokens = (
+                cache.keys[:, 0, start - prior : start]
+                if prior > 0 and cache is not None and cache.keys is not None
+                else None
+            )
+            closed = self._encode_closed(tokens, prior_tokens, start, length, positions)
+            pooled = mx.zeros((b, length, d), dtype=tokens.dtype)
+            if closed is not None:
+                n_closed = closed.shape[1]
+                first_rel = (start // r) * r + (r - 1) - start
+                pooled[:, first_rel : first_rel + n_closed * r : r, :] = closed
+        else:
+            prior = min(r - 1, start)
+            parts = []
+            if prior < r - 1:
+                parts.append(mx.zeros((b, r - 1 - prior, d), dtype=tokens.dtype))
+            if prior > 0 and cache is not None and cache.keys is not None:
+                parts.append(cache.keys[:, 0, start - prior : start])
+            prior_buf = (
+                mx.concatenate(parts, axis=1)
+                if len(parts) > 1
+                else (parts[0] if parts else None)
+            )
+            pooled = self._encode(tokens, prior_buf, start, slots, positions)
         if cache is not None:
             _, pooled = cache.update_and_fetch(tokens[:, None], pooled[:, None])
             pooled = pooled[:, 0]
         total = start + length
         if total <= self.topk:
             return None
-        count = total // self.ratio
-        ends = left[:, None] + (self.ratio - 1) + self.ratio * mx.arange(count)[None]
+        count = total // r
+        ends = left[:, None] + (r - 1) + r * mx.arange(count)[None]
         valid = ends < total
-        groups = mx.take_along_axis(
-            pooled, mx.minimum(ends, total - 1)[..., None], axis=1
-        )
+        if not has_left:
+            groups = pooled[:, r - 1 : count * r : r, :]
+        else:
+            groups = mx.take_along_axis(
+                pooled, mx.minimum(ends, total - 1)[..., None], axis=1
+            )
         q = rotate(
             self.rope,
             q.swapaxes(1, 2),
@@ -169,10 +232,12 @@ class CompressedIndexer(nn.Module):
             positions,
         )
         w = self.head_weight_projection(x).astype(mx.float32) * self._weight_scale
-        own = slots // self.ratio
+        own = slots // r
         keep = min(self.group_topk - 1, count)
-        expand = mx.arange(self.ratio)
-        native = self._native_select(q, groups, w, own, valid, keep)
+        expand = mx.arange(r)
+        native = self._native_select(
+            q, groups, w, own, valid, keep, start, left if has_left else None, total
+        )
         if native is not None:
             chosen, picked = native
             picks = mx.where(picked, left[:, None, None] + chosen * self.ratio, total)
@@ -222,7 +287,9 @@ class CompressedIndexer(nn.Module):
         indices = out[0] if len(out) == 1 else mx.concatenate(out, axis=1)
         return indices[:, None].astype(mx.int32)
 
-    def _native_select(self, q, groups, w, own, valid, keep):
+    def _native_select(
+        self, q, groups, w, own, valid, keep, start=None, left=None, total=None
+    ):
         """(groups [B, L, keep], usable mask) on the sparse_index kernels.
 
         The native top-k takes 512 columns, one more than the closed groups a
@@ -230,6 +297,24 @@ class CompressedIndexer(nn.Module):
         """
         if keep + 1 not in indexing.NATIVE_TOPK or groups.shape[1] < keep + 1:
             return None
+        if (
+            start is not None
+            and total is not None
+            and q.shape[2] >= indexing._MIN_ROWS
+            and q.dtype == mx.bfloat16
+        ):
+            lvs = [0] * q.shape[0] if left is None else [int(v) for v in left.tolist()]
+            fused = indexing.select_compressed_nax(
+                q,
+                groups,
+                w,
+                [int(start) - lv for lv in lvs],
+                [(int(total) - lv) // self.ratio for lv in lvs],
+                self.ratio,
+                keep + 1,
+            )
+            if fused is not None:
+                return fused
         scores = indexing.scores(q, groups[:, None], w, causal=False)
         if scores is None:
             scores = indexing.decode_batch_scores(q, groups[:, None], w)

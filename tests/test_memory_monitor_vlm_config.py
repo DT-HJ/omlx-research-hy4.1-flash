@@ -756,3 +756,20 @@ class TestSdpaDispatchEstimate:
             f"got {actual:,} bytes"
         )
         assert actual > output_only
+
+
+def test_hy4_memory_monitor_kv_bytes_per_token():
+    from omlx.memory_monitor import estimate_hy4_kv_bytes_per_token
+    from omlx.patches.hy_v4.config import TextConfig as HyV4TextConfig
+
+    cfg = HyV4TextConfig(
+        model_type="hy_v4_flash",
+        num_hidden_layers=42,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        compressed_indexer_compress_ratio=4,
+        compressed_indexer_head_dim=128,
+        engram_layer_ids=[2, 12, 22, 32],
+    )
+    bf16_b = estimate_hy4_kv_bytes_per_token(cfg, 2)
+    assert bf16_b == float(12 * (1152 + 512) + 16)

@@ -633,7 +633,13 @@ class Attention(nn.Module):
         if indexer is not None:
             topk = indexer(x, qr, mask, index_cache, offset=offset, positions=positions)
             if index_cache is not None:
-                q_nope = mx.depends(q_nope, [index_cache.keys, index_cache.values])
+                deps = [
+                    arr
+                    for arr in (index_cache.keys, index_cache.values)
+                    if arr is not None
+                ]
+                if deps:
+                    q_nope = mx.depends(q_nope, deps)
         elif self.kind == "sparse":
             topk = prev_topk
         if self._capture_topk:
@@ -862,16 +868,36 @@ class Attention(nn.Module):
         ):
             return None
         q_latent = self.embed_q(q_nope).astype(q_nope.dtype)
-        if _nax_host() and q_nope.shape[0] == 1:
-            out = sparse_mla_attention_nax(
-                q_latent,
-                latent.astype(q_nope.dtype),
-                topk.astype(mx.int32),
-                self.scale,
-                q_pe=q_pe,
-                k_pe=k_pe,
-                sinks=self.learnable_sink_param,
-            )
+        if _nax_host():
+            lat_cast = latent.astype(q_nope.dtype)
+            topk_i32 = topk.astype(mx.int32)
+            if q_nope.shape[0] == 1:
+                out = sparse_mla_attention_nax(
+                    q_latent,
+                    lat_cast,
+                    topk_i32,
+                    self.scale,
+                    q_pe=q_pe,
+                    k_pe=k_pe,
+                    sinks=self.learnable_sink_param,
+                )
+            else:
+                parts = []
+                for bi in range(q_nope.shape[0]):
+                    part = sparse_mla_attention_nax(
+                        q_latent[bi : bi + 1],
+                        lat_cast[bi : bi + 1],
+                        topk_i32[bi : bi + 1],
+                        self.scale,
+                        q_pe=q_pe[bi : bi + 1],
+                        k_pe=k_pe[bi : bi + 1],
+                        sinks=self.learnable_sink_param,
+                    )
+                    if part is None:
+                        parts = None
+                        break
+                    parts.append(part)
+                out = mx.concatenate(parts, axis=0) if parts is not None else None
             if out is not None:
                 return self.unembed_out(out)
         if not attn_fast.NATIVE_AVAILABLE:
