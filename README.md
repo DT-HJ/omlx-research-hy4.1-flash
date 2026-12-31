@@ -125,13 +125,17 @@ Measured on **MacBook Pro M5 Max 40c, 128 GiB**, macOS `27.3.1`, MLX `0.33.0`, `
     "hy4_confidence_cut_threshold": 0.65,
     "mtp_enabled": true,
     "mtp_adaptive_max_depth": 7,
-    "max_context_window": 262144,
-    "max_tokens": 131072
+    "max_context_window": 1048576,
+    "max_tokens": 131072,
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "top_k": 0
   }
 }
 ```
 
-For **`lossless`**, set `hy4_w4a8_prefill: false`, `hy4_fp8_w8a8_prefill: false`, `hy4_mla_latent_scheme: null`, `hy4_confidence_cut_threshold: null`, and `mtp_adaptive_max_depth: 3`.
+- Context and sampling match the official `tencent/Hy4.1-flash-INT4` model card and `generation_config.json` (`max_position_embeddings: 1048576`, `temperature: 0.9`, `top_p: 1.0`, `top_k: -1` mapped to oMLX `0` = disabled; vLLM recipe `num_speculative_tokens: 7`). Note: on 128 GiB Macs, E2E serving has been verified up to `119K` (standalone `196K`); `256K–1Mi` is estimated within the `107.52 GiB` wired cap under `full_turbo` (`~90.55 GiB`) but remains empirically untested.
+- For **`lossless`**, set `hy4_w4a8_prefill: false`, `hy4_fp8_w8a8_prefill: false`, `hy4_mla_latent_scheme: null`, `hy4_confidence_cut_threshold: null`, and `mtp_adaptive_max_depth: 3`.
 
 ---
 
