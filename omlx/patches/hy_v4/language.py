@@ -9,6 +9,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 from mlx_vlm.models.base import LanguageModelOutput, create_attention_mask
 
@@ -17,11 +18,12 @@ from ...oqh.trellis import TrellisExperts
 from ..deepseek_v4 import verify_qmv
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
+from ..deepseek_v41.storage import ADVISE_MAX_ROWS, DiskEngramEmbedding
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
 from . import exact, verify_dispatch
 from . import kernels as hc_kernels
 from .config import TextConfig
-from .flash import Engram
+from .flash import Engram, engram_prefetch_scope
 from .layers import (
     MLP,
     Attention,
@@ -167,6 +169,8 @@ class TextModel(nn.Module):
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.reset_projection_state()
+        self._engram_prefetch = None
+        self._engram_next_prefetch = None
         kinds = args.attention_kinds
         self._first = {k: kinds.index(k) for k in ("sparse", "sliding") if k in kinds}
 
@@ -205,33 +209,40 @@ class TextModel(nn.Module):
         streams = mx.contiguous(
             mx.broadcast_to(h[:, :, None, :], (b, length, self.args.hc_mult, d))
         )
-        if (
-            b == 1
-            and h.dtype == mx.bfloat16
-            and not self.training
-            and verify_dispatch.eligible(length)
-            and hc_kernels.available()
-            and _is_undo_armed()
-            and not _is_decode_consistent_armed()
-            and len(cache) == len(self.layers)
-            and all(c is not None for c in cache)
+        ngrams = engram_inputs[0] if engram_inputs is not None else None
+        prefetch = self._engram_prefetch if not self.training else None
+        following = self._engram_next_prefetch if not self.training else None
+        carry_release = following.start_deferred if following is not None else None
+        with engram_prefetch_scope(
+            self.layers, ngrams, prefetch, carry_release=carry_release
         ):
-            stack = self._verify_stack
-            if stack is None or not stack.matches(self.layers):
-                stack = LayerStack(self.layers, h)
-                object.__setattr__(self, "_verify_stack", stack)
-            if any(stack.ready):
-                streams = stack(streams, cache, masks, engram_inputs, positions)
-                return self.norm(self.hc_head(streams))
-        prev_topk = None
-        kinds = self.args.attention_kinds
-        for layer, c, kind in zip(self.layers, cache, kinds):
-            streams, topk = layer(
-                streams, masks.get(kind), c, prev_topk, engram_inputs, positions
-            )
-            if kind == "sparse":
-                prev_topk = topk
-        return self.norm(self.hc_head(streams))
+            if (
+                b == 1
+                and h.dtype == mx.bfloat16
+                and not self.training
+                and verify_dispatch.eligible(length)
+                and hc_kernels.available()
+                and _is_undo_armed()
+                and not _is_decode_consistent_armed()
+                and len(cache) == len(self.layers)
+                and all(c is not None for c in cache)
+            ):
+                stack = self._verify_stack
+                if stack is None or not stack.matches(self.layers):
+                    stack = LayerStack(self.layers, h)
+                    object.__setattr__(self, "_verify_stack", stack)
+                if any(stack.ready):
+                    streams = stack(streams, cache, masks, engram_inputs, positions)
+                    return self.norm(self.hc_head(streams))
+            prev_topk = None
+            kinds = self.args.attention_kinds
+            for layer, c, kind in zip(self.layers, cache, kinds):
+                streams, topk = layer(
+                    streams, masks.get(kind), c, prev_topk, engram_inputs, positions
+                )
+                if kind == "sparse":
+                    prev_topk = topk
+            return self.norm(self.hc_head(streams))
 
 
 def _latent_cache(cache):
@@ -557,6 +568,88 @@ class LanguageModel(nn.Module):
                 entries.append(KVCache())
             caches.append(CacheList(*entries))
         return caches
+
+    def prefetch_engram(self, next_ids, current_ids, cache=None) -> None:
+        """Start the next chunk's first Engram table read behind this chunk's tail.
+
+        Follows DeepSeek V4.1's dual-manager carry protocol: ``_engram_next_prefetch``
+        stays owned separately so the active forward's drain never discards the
+        next chunk's read, and starts deferred once the active chunk's last
+        Engram table finishes so page-I/O workers do not contend.
+        """
+        current = getattr(self.model, "_engram_prefetch", None)
+        following = getattr(self.model, "_engram_next_prefetch", None)
+        if current is None or following is None or not self.config.engram_layer_ids:
+            return
+        cur_np = np.asarray(current_ids, dtype=np.int32)
+        nxt_np = np.asarray(next_ids, dtype=np.int32)
+        if cur_np.ndim != 2 or nxt_np.ndim != 2 or nxt_np.shape[0] != 1:
+            following.drain()
+            return
+        if cur_np.shape[1] == 0:
+            following.drain()
+            cur_empty = True
+        else:
+            cur_empty = False
+            if cur_np.shape[0] != 1:
+                following.drain()
+                return
+            if following.has_pending():
+                self.model._engram_prefetch, self.model._engram_next_prefetch = (
+                    following,
+                    current,
+                )
+                current, following = following, current
+                current.activate()
+        if nxt_np.shape[1] == 0:
+            return
+        disk_engs = []
+        for layer in self.layers:
+            eng = getattr(layer, "engram_layer", None)
+            if eng is None:
+                continue
+            table = eng.multi_head_embedding.embedding
+            if isinstance(table, DiskEngramEmbedding) and table._resident is None:
+                disk_engs.append(eng)
+        if not disk_engs:
+            return
+        first_eng = disk_engs[0]
+        table = first_eng.multi_head_embedding.embedding
+        history = _slot_history(cache)
+        if history is not None and getattr(history, "left_padding", None) is not None:
+            following.drain()
+            return
+        width = self.config.engram_max_ngram_size - 1
+        pad = self.config.engram_pad_id
+        lead_parts = []
+        if history is not None and getattr(history, "keys", None) is not None:
+            off = int(history.offset)
+            if off > 0:
+                lo = max(0, off - width)
+                lead_parts.append(np.asarray(history.keys[0, 0, lo:off, 0], dtype=np.int32))
+        if not cur_empty:
+            lead_parts.append(cur_np[0])
+        if lead_parts:
+            lead = np.concatenate(lead_parts)[-width:]
+            if lead.shape[0] < width:
+                lead = np.concatenate(
+                    [np.full((width - lead.shape[0],), pad, dtype=np.int32), lead]
+                )
+        else:
+            lead = np.full((width,), pad, dtype=np.int32)
+        window = np.concatenate([lead, nxt_np[0]])
+        length = nxt_np.shape[1]
+        ngrams_np = np.stack(
+            [window[width - j : width - j + length] for j in range(width + 1)],
+            axis=-1,
+        )[None]
+        rows_np = first_eng.hash_rows_np(ngrams_np)
+        if rows_np.size <= ADVISE_MAX_ROWS:
+            return
+        if cur_empty:
+            current.submit(table, rows_np)
+        else:
+            following.submit_carry(table, rows_np, defer=len(disk_engs) > 1)
 
     def _engram_inputs(
         self, ids: mx.array, cache, positions=None

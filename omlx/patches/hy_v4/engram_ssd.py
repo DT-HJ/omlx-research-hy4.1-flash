@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..deepseek_v41.residency import header_with_offset
+from ..deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +100,16 @@ class _Load:
     def __init__(self, plan):
         self.plan = plan
         self.readers = {}
+        self.prefetch = None
+        self.next_prefetch = None
 
     def close(self):
+        if self.next_prefetch is not None:
+            self.next_prefetch.close()
+            self.next_prefetch = None
+        if self.prefetch is not None:
+            self.prefetch.close()
+            self.prefetch = None
         for reader in self.readers.values():
             reader.close()
         self.readers.clear()
@@ -118,8 +127,6 @@ def open_embedding(layer):
     state = _current_load.get()
     if state is None:
         return None
-    from ..deepseek_v41.storage import DiskEngramEmbedding
-
     table = state.plan.tables[layer]
     reader = DiskEngramEmbedding(
         table.weight_file,
@@ -145,7 +152,7 @@ def _install_load_hooks(vlm_utils):
 
         def read_shard(path):
             state = _current_load.get()
-            skipped = state.plan.skipped.get(Path(path).absolute()) if state else None
+            skipped = state.plan.skipped.get(Path(path).resolve()) if state else None
             if not skipped:
                 return read(path)
             return {k: v for k, v in read(path).items() if k not in skipped}
@@ -189,6 +196,10 @@ def load(model_path, *, trust_remote_code=False, lazy=False):
         raise
     finally:
         _current_load.reset(token)
+    state.prefetch = EngramPrefetch()
+    state.next_prefetch = EngramPrefetch()
+    model.language_model.model._engram_prefetch = state.prefetch
+    model.language_model.model._engram_next_prefetch = state.next_prefetch
     model._omlx_engram_ssd = state
     logger.info(
         "Hy4 Engram SSD offload: %d tables, %.2f GiB",

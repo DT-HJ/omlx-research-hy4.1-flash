@@ -1994,3 +1994,108 @@ def test_packed_indexer_cachelist_blocks_are_fully_sliceable_in_prefix_cache(tmp
             ).item()
     finally:
         ssd.close()
+
+
+def test_engram_prefetch_scope_and_load_hooks():
+    from types import SimpleNamespace
+
+
+    from omlx.patches.deepseek_v41.storage import ADVISE_MAX_ROWS, DiskEngramEmbedding
+    from omlx.patches.hy_v4 import verify_dispatch
+    from omlx.patches.hy_v4.config import TextConfig as HyV4TextConfig
+    from omlx.patches.hy_v4.flash import Engram, engram_prefetch_scope
+
+    class _FakeDiskTable(DiskEngramEmbedding):
+        def __init__(self, layer_id, log):
+            self.layer_id = layer_id
+            self.log = log
+            self._resident = None
+            self._started = None
+            self._prefetched = None
+
+        def start(self, ids):
+            host = np.asarray(ids, dtype=np.int64)
+            self.log.append(("start", self.layer_id, int(host.size)))
+            self._started = (host, True)
+            return True
+
+    class _FakePrefetch:
+        def __init__(self, log):
+            self.log = log
+
+        def submit(self, table, ids):
+            self.log.append(("submit", table.layer_id, int(ids.size)))
+
+        def drain(self):
+            self.log.append(("drain", None, 0))
+
+    def _fake_layer(layer_id, log):
+        table = _FakeDiskTable(layer_id, log)
+        eng = SimpleNamespace(
+            layer_id=layer_id,
+            hash_rows=lambda ng, lid=layer_id: ng + lid,
+            multi_head_embedding=SimpleNamespace(embedding=table),
+        )
+        return SimpleNamespace(engram_layer=eng)
+
+    log = []
+    layers = [_fake_layer(2, log), _fake_layer(12, log)]
+    ngrams = mx.zeros((1, 4, 16), dtype=mx.int32)
+    assert ngrams.size <= ADVISE_MAX_ROWS
+    with engram_prefetch_scope(layers, ngrams, _FakePrefetch(log)):
+        assert log == [("start", 2, 64), ("start", 12, 64)]
+    assert all(
+        t._started is None
+        for t in (lyr.engram_layer.multi_head_embedding.embedding for lyr in layers)
+    )
+
+    log.clear()
+    ngrams_big = mx.zeros((1, 32, 16), dtype=mx.int32)
+    assert ngrams_big.size > ADVISE_MAX_ROWS
+    released = []
+    try:
+        with engram_prefetch_scope(
+            layers,
+            ngrams_big,
+            _FakePrefetch(log),
+            carry_release=lambda: released.append(1),
+        ):
+            assert log == [("submit", 2, 512)]
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert log[-1] == ("drain", None, 0)
+    assert released == [1]
+
+    log.clear()
+    verify_dispatch.set_armed(True)
+    try:
+        with engram_prefetch_scope(layers, mx.zeros((1, 5, 16), dtype=mx.int32), _FakePrefetch(log)):
+            assert log == []
+    finally:
+        verify_dispatch.set_armed(False)
+
+    cfg = HyV4TextConfig(
+        hidden_size=256,
+        num_hidden_layers=4,
+        engram_layer_ids=[2],
+        engram_max_ngram_size=3,
+        engram_n_head_per_ngram=8,
+        engram_n_embed_per_ngram=256,
+        engram_lookup_table_size=1024,
+        engram_pad_id=1,
+        engram_seed=1234,
+        engram_layer_head_vocab_sizes={
+            "2": [
+                [101, 103, 107, 109, 113, 127, 131, 137],
+                [139, 149, 151, 157, 163, 167, 173, 179],
+            ]
+        },
+        hc_mult=4,
+    )
+    eng = Engram(cfg, 2)
+    eng.lookup_table = mx.array(
+        np.random.default_rng(7).integers(0, 300, size=(1024,), dtype=np.int32)
+    )
+    ng = np.random.default_rng(9).integers(0, 1200, size=(1, 128, 3), dtype=np.int32)
+    assert np.array_equal(np.asarray(eng.hash_rows(mx.array(ng))), eng.hash_rows_np(ng))

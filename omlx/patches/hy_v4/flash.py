@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
+from threading import local
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ..deepseek_v41.storage import DiskEngramEmbedding
+from ..deepseek_v41.storage import (
+    ADVISE_MAX_ROWS,
+    DiskEngramEmbedding,
+    EngramPrefetch,
+)
 from . import exact, indexing, verify_dispatch
 from .config import TextConfig
 from .engram_ssd import open_embedding
@@ -372,6 +378,106 @@ class _Table(nn.Module):
         )
 
 
+_PREFETCH_LOCAL = local()
+
+
+class _EngramPrefetchScope:
+    def __init__(self, entries, prefetch, carry_release=None):
+        self.rows = {eng.layer_id: rows for eng, rows in entries}
+        self.order = [eng.layer_id for eng, _ in entries]
+        self.tables = {
+            eng.layer_id: eng.multi_head_embedding.embedding for eng, _ in entries
+        }
+        self.prefetch = prefetch
+        self.carry_release = carry_release
+        self._carry_released = False
+        self.started_tables = []
+
+    def release_carry(self):
+        if self.carry_release is not None and not self._carry_released:
+            self._carry_released = True
+            self.carry_release()
+
+    def advance(self, layer_id):
+        if self.prefetch is None:
+            return
+        try:
+            pos = self.order.index(layer_id)
+        except ValueError:
+            return
+        if pos + 1 >= len(self.order):
+            self.release_carry()
+            return
+        nxt = self.order[pos + 1]
+        self.prefetch.submit(self.tables[nxt], self.rows[nxt])
+
+
+def _drain_if_pending(prefetch) -> None:
+    if prefetch is None:
+        return
+    has_pending = getattr(prefetch, "has_pending", None)
+    if callable(has_pending) and has_pending():
+        prefetch.drain()
+
+
+@contextmanager
+def engram_prefetch_scope(
+    layers, ngrams, prefetch: EngramPrefetch | None, *, carry_release=None
+):
+    """Prehash all disk-backed Engram layers and overlap SSD reads with compute."""
+    disk = []
+    for layer in layers:
+        eng = getattr(layer, "engram_layer", None)
+        if eng is None:
+            continue
+        table = eng.multi_head_embedding.embedding
+        if isinstance(table, DiskEngramEmbedding) and table._resident is None:
+            disk.append(eng)
+    if not disk or ngrams is None:
+        if carry_release is not None:
+            carry_release()
+        yield
+        return
+
+    # On multi-row verify blocks, synchronous pre-eval + C++ row reads add
+    # ~4 ms on warm page-cache hits; keep LayerStack's existing async_eval path.
+    if verify_dispatch.armed():
+        _drain_if_pending(prefetch)
+        if carry_release is not None:
+            carry_release()
+        yield
+        return
+
+    entries = [(eng, eng.hash_rows(ngrams)) for eng in disk]
+    mx.eval(*[rows for _, rows in entries])
+    use_start = all(rows.size <= ADVISE_MAX_ROWS for _, rows in entries)
+    active_prefetch = None if use_start else prefetch
+    if use_start:
+        _drain_if_pending(prefetch)
+    scope = _EngramPrefetchScope(entries, active_prefetch, carry_release=carry_release)
+    prev = getattr(_PREFETCH_LOCAL, "scope", None)
+    _PREFETCH_LOCAL.scope = scope
+    try:
+        if use_start:
+            for eng, rows in entries:
+                table = eng.multi_head_embedding.embedding
+                if table.start(rows):
+                    scope.started_tables.append(table)
+        elif active_prefetch is not None:
+            first_eng, first_rows = entries[0]
+            active_prefetch.submit(
+                first_eng.multi_head_embedding.embedding, first_rows
+            )
+        yield
+    finally:
+        _PREFETCH_LOCAL.scope = prev
+        if active_prefetch is not None:
+            active_prefetch.drain()
+        scope.release_carry()
+        for table in scope.started_tables:
+            table._started = None
+
+
 class Engram(nn.Module):
     """Hashed n-gram memory added to the hidden streams before attention.
 
@@ -415,6 +521,7 @@ class Engram(nn.Module):
         self.unified_per_hc_scales = [mx.zeros((d,)) for _ in range(self.hc_mult)]
         self._multipliers = None
         self._multipliers_source = None
+        self._np_hash_cache = None
 
     def multipliers(self) -> mx.array:
         table = self.lookup_table
@@ -427,24 +534,58 @@ class Engram(nn.Module):
             self._multipliers_source = table
         return self._multipliers
 
-    def hash_rows(self, ngrams: mx.array) -> mx.array:
-        """[B, L, max_order] token ids -> [B, L, heads] table rows."""
-        table = self.lookup_table
+    def _hash_rows_impl(self, ngrams, *, xp, table, mult, moduli, offsets, i32, i64):
         size = table.shape[0]
-        ids = ngrams.astype(mx.int32)
-        compressed = table[mx.minimum(ids, size - 1)]
-        compressed = mx.where(ids < size, compressed, table[self.pad_id])
-        mixed = compressed.astype(mx.int64) * self.multipliers()
+        ids = ngrams.astype(i32)
+        compressed = table[xp.minimum(ids, size - 1)]
+        compressed = xp.where(ids < size, compressed, table[self.pad_id])
+        mixed = compressed.astype(i64) * mult
         heads = []
         for order in range(2, self.max_order + 1):
             mix = mixed[..., 0]
             for j in range(1, order):
-                mix = mx.bitwise_xor(mix, mixed[..., j])
+                mix = xp.bitwise_xor(mix, mixed[..., j])
             lo = (order - 2) * self.heads_per_order
-            moduli = self._moduli[lo : lo + self.heads_per_order]
-            heads.append(mix[..., None] % moduli)
-        rows = mx.concatenate(heads, axis=-1) + self._offsets
-        return rows.astype(mx.int32)
+            heads.append(mix[..., None] % moduli[lo : lo + self.heads_per_order])
+        return (xp.concatenate(heads, axis=-1) + offsets).astype(i32)
+
+    def hash_rows_np(self, ngrams: np.ndarray) -> np.ndarray:
+        """Host NumPy equivalent of :meth:`hash_rows` for async carry prefetch."""
+        table = self.lookup_table
+        cached = self._np_hash_cache
+        if cached is None or cached[0] is not table:
+            cached = (
+                table,
+                np.asarray(table, dtype=np.int32),
+                np.asarray(self.multipliers(), dtype=np.int64),
+                np.asarray(self._moduli, dtype=np.int64),
+                np.asarray(self._offsets, dtype=np.int64),
+            )
+            self._np_hash_cache = cached
+        _, table_np, mult, moduli_np, offsets_np = cached
+        return self._hash_rows_impl(
+            np.asarray(ngrams, dtype=np.int32),
+            xp=np,
+            table=table_np,
+            mult=mult,
+            moduli=moduli_np,
+            offsets=offsets_np,
+            i32=np.int32,
+            i64=np.int64,
+        )
+
+    def hash_rows(self, ngrams: mx.array) -> mx.array:
+        """[B, L, max_order] token ids -> [B, L, heads] table rows."""
+        return self._hash_rows_impl(
+            ngrams,
+            xp=mx,
+            table=self.lookup_table,
+            mult=self.multipliers(),
+            moduli=self._moduli,
+            offsets=self._offsets,
+            i32=mx.int32,
+            i64=mx.int64,
+        )
 
     def lookup(self, rows: mx.array) -> mx.array:
         # A module call, so an oQ-quantized table dequantizes only these rows.
@@ -452,15 +593,24 @@ class Engram(nn.Module):
 
     def __call__(self, streams: mx.array, ngrams: mx.array, keep: mx.array) -> mx.array:
         dtype = streams.dtype
-        rows = self.hash_rows(ngrams)
-        if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
-            table = self.multi_head_embedding.embedding
-            if isinstance(table, DiskEngramEmbedding) and table._resident is None:
-                # Submit the IDs first so the host can read them as soon as
-                # they're ready, while the GPU starts the completed prefix.
-                mx.async_eval(rows)
-                mx.async_eval(streams)
+        scope = getattr(_PREFETCH_LOCAL, "scope", None)
+        rows = scope.rows.get(self.layer_id) if scope is not None else None
+        if rows is None:
+            rows = self.hash_rows(ngrams)
+            if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
+                table = self.multi_head_embedding.embedding
+                if isinstance(table, DiskEngramEmbedding) and table._resident is None:
+                    # Submit the IDs first so the host can read them as soon as
+                    # they're ready, while the GPU starts the completed prefix.
+                    mx.async_eval(rows)
+                    mx.async_eval(streams)
+        elif scope.prefetch is not None:
+            # Submit all layers built so far so the GPU computes while the host
+            # waits for this Engram table's SSD read.
+            mx.async_eval(streams)
         x = self.lookup(rows).astype(dtype)
+        if scope is not None:
+            scope.advance(self.layer_id)
         if self.fp8:
             x = fp8_round_trip(x)
         gains = mx.stack([n.weight for n in self.lookup_per_head_norms]).astype(
